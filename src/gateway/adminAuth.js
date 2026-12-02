@@ -161,7 +161,7 @@ function verifyLogin(email, password, reqMeta = {}) {
         );
     } else {
         // Fallback to .env password if no custom hash has been generated yet
-        const envPassword = process.env.ADMIN_PASSWORD || 'admin#yuripay2026';
+        const envPassword = process.env.ADMIN_PASSWORD;
         isPasswordCorrect = (cleanPassword === envPassword);
 
         // Auto-migrate to secure PBKDF2 hash on first successful login

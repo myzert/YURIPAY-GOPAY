@@ -1,4 +1,5 @@
-require('dotenv').config();
+require('./env-loader');
+
 const { createWebServer } = require('./src/web/server');
 const { startPaymentChecker, stopPaymentChecker } = require('./src/gateway/paymentChecker');
 const db = require('./src/database/db');

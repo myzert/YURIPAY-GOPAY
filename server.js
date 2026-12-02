@@ -1,4 +1,5 @@
-require('dotenv').config();
+require('./env-loader');
+
 const express = require('express');
 const session = require('express-session');
 const cors = require('cors');
@@ -18,8 +19,8 @@ const STORE_LOGO_URL = process.env.STORE_LOGO_URL || '';
 const STORE_WEBSITE_URL = process.env.STORE_WEBSITE_URL || '';
 const DEFAULT_SUCCESS_THEME = process.env.DEFAULT_SUCCESS_THEME || 'anime';
 const ADMIN_EMAIL = process.env.ADMIN_EMAIL || 'admin@example.com';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin#yuripay2026';
-const SESSION_SECRET = process.env.SESSION_SECRET || 'yuripay_super_secret_session_key_9981248712';
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+const SESSION_SECRET = process.env.SESSION_SECRET;
 const PAYMENT_ROOT_REDIRECT_URL = process.env.PAYMENT_ROOT_REDIRECT_URL || process.env.STEALTH_REDIRECT_URL || STORE_WEBSITE_URL || 'https://github.com/myzert/YURIPAY-GOPAY';
 
 /**
