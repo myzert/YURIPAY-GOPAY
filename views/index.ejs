@@ -1337,9 +1337,20 @@
         const arigatoLocal = document.getElementById('soundbox-audio-local');
         const arigatoOnline = document.getElementById('soundbox-audio-online');
 
-        // Initial Data from Server
-        const INITIAL_PAYMENTS = <%- JSON.stringify(recentPayments || []) %>;
-        const INITIAL_STATS = <%- JSON.stringify(stats || {}) %>;
+        // HTML Escaping Helper to prevent Stored XSS in innerHTML sinks
+        function escapeHtml(value) {
+            if (value === null || value === undefined) return '';
+            return String(value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // Initial Data from Server (safely escaped for inline <script> context)
+        const INITIAL_PAYMENTS = <%- JSON.stringify(recentPayments || []).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\//g, '\\u002f').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %>;
+        const INITIAL_STATS = <%- JSON.stringify(stats || {}).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\//g, '\\u002f').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %>;
 
         // --- Theme Engine ---
         function initTheme() {
@@ -1554,13 +1565,13 @@
 
                 return `
                     <tr class="hover:bg-slate-50/50 dark:hover:bg-slate-800/40 transition">
-                        <td class="py-3 px-3 font-mono font-bold text-slate-800 dark:text-slate-200">${p.order_id || p.orderId || p.id.substring(0, 8)}</td>
-                        <td class="py-3 px-3 text-slate-600 dark:text-slate-400 truncate max-w-[150px]">${p.custom_name || p.customName || 'Pesanan'}</td>
+                        <td class="py-3 px-3 font-mono font-bold text-slate-800 dark:text-slate-200">${escapeHtml(p.order_id || p.orderId || (p.id ? p.id.substring(0, 8) : ''))}</td>
+                        <td class="py-3 px-3 text-slate-600 dark:text-slate-400 truncate max-w-[150px]">${escapeHtml(p.custom_name || p.customName || 'Pesanan')}</td>
                         <td class="py-3 px-3 font-mono font-extrabold text-slate-900 dark:text-white">${formatRupiah(p.total_amount || p.totalAmount)}</td>
                         <td class="py-3 px-3">${statusBadge}</td>
                         <td class="py-3 px-3 font-mono text-[11px] text-slate-400">${formatDate(p.created_at || p.createdAt)}</td>
                         <td class="py-3 px-3 text-right">
-                            <button onclick="openTransactionDrawer('${p.id}')" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-fintech-blue hover:bg-slate-200 transition">
+                            <button onclick="openTransactionDrawer('${escapeHtml(p.id)}')" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-fintech-blue hover:bg-slate-200 transition">
                                 Detail
                             </button>
                         </td>
@@ -1743,17 +1754,17 @@
                     return `
                         <tr class="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
                             <td class="py-3 px-4">
-                                <p class="font-mono font-bold text-slate-900 dark:text-white">${p.order_id || p.orderId || p.id.substring(0, 8)}</p>
-                                <p class="font-mono text-[10px] text-slate-400 truncate max-w-[120px]">${p.id}</p>
+                                <p class="font-mono font-bold text-slate-900 dark:text-white">${escapeHtml(p.order_id || p.orderId || (p.id ? p.id.substring(0, 8) : ''))}</p>
+                                <p class="font-mono text-[10px] text-slate-400 truncate max-w-[120px]">${escapeHtml(p.id)}</p>
                             </td>
-                            <td class="py-3 px-4 text-slate-700 dark:text-slate-300 truncate max-w-[180px]">${p.custom_name || p.customName || '-'}</td>
+                            <td class="py-3 px-4 text-slate-700 dark:text-slate-300 truncate max-w-[180px]">${escapeHtml(p.custom_name || p.customName || '-')}</td>
                             <td class="py-3 px-4 font-mono font-black text-slate-900 dark:text-white">${formatRupiah(p.total_amount || p.totalAmount)}</td>
                             <td class="py-3 px-4">${statusBadge}</td>
                             <td class="py-3 px-4 font-mono text-[11px] text-slate-500">${formatDate(p.created_at || p.createdAt)}</td>
                             <td class="py-3 px-4 font-mono text-[11px] ${isPaid ? 'text-emerald-600 font-bold' : 'text-slate-400'}">${p.paid_at || p.paidAt ? formatDate(p.paid_at || p.paidAt) : '-'}</td>
                             <td class="py-3 px-4 text-right">
                                 <div class="flex items-center justify-end gap-1.5">
-                                    <button onclick="openTransactionDrawer('${p.id}')"
+                                    <button onclick="openTransactionDrawer('${escapeHtml(p.id)}')"
                                         class="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-200 font-bold transition">
                                         <i class="fa-solid fa-eye mr-1"></i> Detail
                                     </button>
@@ -1921,7 +1932,8 @@
                     return;
                 }
 
-                tbody.innerHTML = data.logs.map(l => {
+                window.__currentLogs = data.logs;
+                tbody.innerHTML = data.logs.map((l, idx) => {
                     const sevColors = {
                         INFO: 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300',
                         SUCCESS: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300',
@@ -1929,19 +1941,19 @@
                         ERROR: 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300',
                         CRITICAL: 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300'
                     };
-                    const sevBadge = `<span class="px-2 py-0.5 rounded-full text-[9px] font-extrabold ${sevColors[l.severity] || sevColors.INFO}">${l.severity}</span>`;
-                    const catBadge = `<span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">${l.category}</span>`;
+                    const sevBadge = `<span class="px-2 py-0.5 rounded-full text-[9px] font-extrabold ${sevColors[l.severity] || sevColors.INFO}">${escapeHtml(l.severity)}</span>`;
+                    const catBadge = `<span class="px-2 py-0.5 rounded-full text-[9px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400">${escapeHtml(l.category)}</span>`;
 
                     return `
                         <tr class="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition">
                             <td class="py-3 px-4 font-mono text-[11px] text-slate-400">${formatDate(l.timestamp)}</td>
                             <td class="py-3 px-3">${sevBadge}</td>
                             <td class="py-3 px-3">${catBadge}</td>
-                            <td class="py-3 px-4 font-bold text-slate-800 dark:text-slate-200">${l.action}</td>
-                            <td class="py-3 px-4 text-slate-600 dark:text-slate-400 truncate max-w-[220px]">${l.message}</td>
-                            <td class="py-3 px-3 font-mono text-[10px] text-slate-400">${l.ip || '-'}</td>
+                            <td class="py-3 px-4 font-bold text-slate-800 dark:text-slate-200">${escapeHtml(l.action)}</td>
+                            <td class="py-3 px-4 text-slate-600 dark:text-slate-400 truncate max-w-[220px]">${escapeHtml(l.message)}</td>
+                            <td class="py-3 px-3 font-mono text-[10px] text-slate-400">${escapeHtml(l.ip || '-')}</td>
                             <td class="py-3 px-4 text-right">
-                                <button onclick='openLogDrawer(${JSON.stringify(l).replace(/'/g, "&apos;")})'
+                                <button onclick="openLogDrawer(window.__currentLogs[${idx}])"
                                     class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-[11px] font-bold hover:bg-slate-200 transition">
                                     Inspeksi
                                 </button>
@@ -1951,7 +1963,7 @@
                 }).join('');
 
             } catch (e) {
-                tbody.innerHTML = `<tr><td colspan="7" class="text-center py-6 text-rose-500 text-xs">Gagal memuat log: ${e.message}</td></tr>`;
+                tbody.innerHTML = `<tr><td colspan="7" class="text-center py-6 text-rose-500 text-xs">Gagal memuat log: ${escapeHtml(e.message)}</td></tr>`;
             }
         }
 

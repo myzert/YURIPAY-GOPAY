@@ -1186,8 +1186,8 @@
         // Data from Server
         const paymentId = "<%= payment ? payment.payment_id : '' %>";
         const orderId = "<%= payment ? payment.order_id : '' %>";
-        const rawQrisCode = "<%- payment && payment.qris_code ? payment.qris_code : '' %>";
-        const rawQrImage = "<%- payment && payment.qr_image ? payment.qr_image : '' %>";
+        const rawQrisCode = <%- JSON.stringify(payment && payment.qris_code ? payment.qris_code : '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\//g, '\\u002f').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %>;
+        const rawQrImage = <%- JSON.stringify(payment && payment.qr_image ? payment.qr_image : '').replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/\//g, '\\u002f').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') %>;
         const expiresTimestamp = <%= payment && payment.expires_timestamp ? payment.expires_timestamp : 0 %>;
         const redirectUrl = "<%= payment && payment.redirect_url ? payment.redirect_url : '' %>";
         const totalAmount = <%= payment ? payment.amount : 0 %>;

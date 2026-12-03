@@ -25,47 +25,89 @@ const requiredVars = [
   "TRANSACTION_TIMEOUT_MINUTES",
 ];
 
-const currentEnvVars = Object.keys(process.env);
-const missingVars = requiredVars.filter(
-  (key) => !currentEnvVars.includes(key) || !process.env[key].trim(),
-);
+const DISALLOWED_VALUES = {
+  API_PUBLIC_KEY: new Set([
+    "pk_live_change_me_or_generate_in_dashboard",
+  ]),
+  API_SECRET_KEY: new Set([
+    "sk_live_change_me_or_generate_in_dashboard",
+    "yuripay_live_key_9981248712",
+    "YOUR_GOPAY_API_KEY",
+  ]),
+  API_KEY: new Set([
+    "sk_live_change_me_or_generate_in_dashboard",
+    "yuripay_live_key_9981248712",
+    "YOUR_GOPAY_API_KEY",
+  ]),
+  ADMIN_PASSWORD: new Set([
+    "buat_password_admin_yang_sangat_kuat_123",
+    "admin#yuripay2026",
+    "adminstore123",
+    "admin",
+    "password",
+    "123456",
+    "12345678",
+  ]),
+  SESSION_SECRET: new Set([
+    "acak_string_rahasia_sesi_minimal_32_karakter_random",
+    "yuripay_session_secret_2026",
+    "super_secret_gopay_merchant_key_892374",
+  ]),
+};
 
-// Make sure all required variables are set
-let isPassed = true;
-if (missingVars.length > 0) {
-  console.error(
-    `[ERROR] Missing environment variables: ${missingVars.join(", ")}`,
+const MIN_LENGTHS = {
+  API_PUBLIC_KEY: 16,
+  API_SECRET_KEY: 16,
+  API_KEY: 16,
+  ADMIN_PASSWORD: 8,
+  SESSION_SECRET: 32,
+};
+
+function validateEnv(env = process.env) {
+  const missingVars = requiredVars.filter(
+    (key) => !Object.prototype.hasOwnProperty.call(env, key) || !String(env[key] ?? "").trim(),
   );
-  isPassed = false;
+
+  if (missingVars.length > 0) {
+    return {
+      ok: false,
+      errors: [`[ERROR] Missing environment variables: ${missingVars.join(", ")}`],
+    };
+  }
+
+  const errors = [];
+
+  for (const [key, disallowed] of Object.entries(DISALLOWED_VALUES)) {
+    const val = String(env[key] ?? "").trim();
+    if (disallowed.has(val)) {
+      errors.push(`[ALERT] ${key} is using an insecure default/example value, please change it!`);
+      continue;
+    }
+    const minLen = MIN_LENGTHS[key];
+    if (minLen && val.length < minLen) {
+      errors.push(`[ALERT] ${key} is too weak (minimum ${minLen} characters required)!`);
+    }
+  }
+
+  if (errors.length > 0) {
+    errors.push("[ALERT] Environment variables are not set correctly, please check the logs above.");
+    return { ok: false, errors };
+  }
+
+  return { ok: true, errors: [] };
+}
+
+const result = validateEnv(process.env);
+if (!result.ok) {
+  for (const msg of result.errors) {
+    console.error(msg);
+  }
   process.exit(1);
 }
 
-// Make sure the value of variable not same as example
-if (
-  process.env.API_PUBLIC_KEY === "pk_live_change_me_or_generate_in_dashboard"
-) {
-  console.warn("[WARN] API_PUBLIC_KEY is same as default value.");
-  isPassed = false;
-}
-if (process.env.ADMIN_PASSWORD === "buat_password_admin_yang_sangat_kuat_123") {
-  console.error(
-    "[ALERT] ADMIN_PASSWORD is same as default value, please change it!",
-  );
-  isPassed = false;
-}
-if (
-  process.env.SESSION_SECRET ===
-  "acak_string_rahasia_sesi_minimal_32_karakter_random"
-) {
-  console.error(
-    "[ALERT] SESSION_SECRET is same as default value, please change it!",
-  );
-  isPassed = false;
-}
-
-if (!isPassed) {
-  console.error(
-    "[ALERT] Environment variables are not set correctly, please check the logs above.",
-  );
-  process.exit(1);
-}
+module.exports = {
+  requiredVars,
+  DISALLOWED_VALUES,
+  MIN_LENGTHS,
+  validateEnv,
+};

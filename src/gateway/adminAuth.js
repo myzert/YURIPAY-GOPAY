@@ -53,6 +53,53 @@ function saveAuditLogs() {
 // Initial load
 loadAuditLogs();
 
+const KNOWN_INSECURE_PASSWORDS = [
+    'admin#yuripay2026',
+    'adminstore123',
+    'buat_password_admin_yang_sangat_kuat_123',
+    'admin',
+    'password',
+    '123456',
+    '12345678'
+];
+
+/**
+ * Constant-time string comparison via SHA-256 digest
+ */
+function timingSafeStringEqual(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const da = crypto.createHash('sha256').update(a).digest();
+    const db = crypto.createHash('sha256').update(b).digest();
+    return crypto.timingSafeEqual(da, db);
+}
+
+/**
+ * Check if a stored PBKDF2 hash corresponds to any known insecure default password
+ */
+function isHashOfKnownDefault(storedHashHex, salt) {
+    if (!storedHashHex || !salt) return false;
+    const storedBuf = Buffer.from(storedHashHex, 'hex');
+    for (const pw of KNOWN_INSECURE_PASSWORDS) {
+        const candidateBuf = Buffer.from(hashPassword(pw, salt), 'hex');
+        if (candidateBuf.length === storedBuf.length && crypto.timingSafeEqual(candidateBuf, storedBuf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Get or initialize the current credential version for session invalidation
+ */
+function getCredentialVersion() {
+    const s = loadSettings();
+    if (!s.credential_version) {
+        s.credential_version = crypto.randomUUID();
+        saveSettings(s);
+    }
+    return s.credential_version;
+}
+
 /**
  * Hash a password using PBKDF2 with SHA-512 (NIST Approved, 100,000 iterations)
  */
@@ -153,24 +200,28 @@ function verifyLogin(email, password, reqMeta = {}) {
         return { success: false, message: 'Email/Username atau kata sandi admin tidak cocok!' };
     }
 
-    if (s.admin_password_hash && s.admin_password_salt) {
-        const testHash = hashPassword(cleanPassword, s.admin_password_salt);
-        isPasswordCorrect = crypto.timingSafeEqual(
-            Buffer.from(testHash, 'hex'),
-            Buffer.from(s.admin_password_hash, 'hex')
-        );
-    } else {
-        // Fallback to .env password if no custom hash has been generated yet
-        const envPassword = process.env.ADMIN_PASSWORD;
-        isPasswordCorrect = (cleanPassword === envPassword);
+    const hasStoredHash = !!(s.admin_password_hash && s.admin_password_salt);
+    const storedHashIsInsecureDefault = hasStoredHash && isHashOfKnownDefault(s.admin_password_hash, s.admin_password_salt);
 
-        // Auto-migrate to secure PBKDF2 hash on first successful login
+    if (hasStoredHash && !storedHashIsInsecureDefault) {
+        const testBuf = Buffer.from(hashPassword(cleanPassword, s.admin_password_salt), 'hex');
+        const storedBuf = Buffer.from(s.admin_password_hash, 'hex');
+        isPasswordCorrect = testBuf.length === storedBuf.length && crypto.timingSafeEqual(testBuf, storedBuf);
+    } else {
+        // Fallback to .env password if no custom hash exists, or if stored hash was a known insecure default
+        const envPassword = process.env.ADMIN_PASSWORD;
+        if (envPassword && !KNOWN_INSECURE_PASSWORDS.includes(envPassword) && !KNOWN_INSECURE_PASSWORDS.includes(cleanPassword)) {
+            isPasswordCorrect = timingSafeStringEqual(cleanPassword, envPassword);
+        }
+
+        // Auto-migrate to secure PBKDF2 hash on first successful login (or replace insecure default hash)
         if (isPasswordCorrect) {
             const salt = crypto.randomBytes(16).toString('hex');
             const hash = hashPassword(cleanPassword, salt);
-            s.admin_email = currentEmail;
+            s.admin_email = s.admin_email || currentEmail;
             s.admin_password_salt = salt;
             s.admin_password_hash = hash;
+            s.credential_version = crypto.randomUUID();
             s.admin_credentials_updated_at = new Date().toISOString();
             saveSettings(s);
         }
@@ -231,6 +282,9 @@ function updateCredentials({ currentPassword, newEmail, newPassword, confirmPass
         if (cleanNewPass.length < 8) {
             return { success: false, message: 'Kata sandi baru minimal harus 8 karakter demi keamanan!' };
         }
+        if (KNOWN_INSECURE_PASSWORDS.includes(cleanNewPass)) {
+            return { success: false, message: 'Kata sandi baru terlalu umum/tidak aman! Gunakan kata sandi yang lebih kuat.' };
+        }
         if (confirmPassword && cleanNewPass !== confirmPassword.trim()) {
             return { success: false, message: 'Konfirmasi kata sandi tidak cocok dengan kata sandi baru!' };
         }
@@ -247,6 +301,7 @@ function updateCredentials({ currentPassword, newEmail, newPassword, confirmPass
         return { success: false, message: 'Tidak ada perubahan yang dikirimkan.' };
     }
 
+    s.credential_version = crypto.randomUUID();
     s.admin_credentials_updated_at = new Date().toISOString();
     saveSettings(s);
 
@@ -286,6 +341,7 @@ module.exports = {
     updateStoreName,
     verifyLogin,
     updateCredentials,
+    getCredentialVersion,
     recordAuditLog,
     getSecurityOverview
 };

@@ -16,6 +16,8 @@ function safeJsonParse(str) {
 
 // In-memory cache for ultra-fast polling
 const activePayments = new Map();
+// In-flight lock for concurrent order_id creation (prevents race-condition duplicates)
+const pendingOrderCreations = new Map();
 
 // Initialize SQLite table for YuriPay transactions
 function initPaymentTable() {
@@ -55,6 +57,16 @@ function initPaymentTable() {
         }
         if (!columns.includes('success_theme')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN success_theme TEXT DEFAULT 'anime';");
+        }
+        if (!columns.includes('auth_scope')) {
+            db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN auth_scope TEXT;");
+        }
+
+        // Enforce uniqueness for active (PENDING / PAID) order_id at DB level
+        try {
+            db.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_order_id ON yuripay_payments(order_id) WHERE order_id IS NOT NULL AND status IN ('PENDING', 'PAID');");
+        } catch (idxErr) {
+            console.warn('[PaymentStore] Unique index notice:', idxErr.message);
         }
 
         // Load active pending payments into memory
@@ -133,6 +145,7 @@ function mapRowToPayment(row) {
         qrisCode: row.qris_code,
         qrImage: row.qr_image,
         status: row.status,
+        authScope: row.auth_scope || null,
         createdAt: new Date(row.created_at),
         expiresAt: new Date(row.expires_at),
         paidAt: row.paid_at ? new Date(row.paid_at) : null,
@@ -141,123 +154,161 @@ function mapRowToPayment(row) {
 }
 
 /**
- * Create dynamic payment transaction with IDEMPOTENCY check
- * Prevents creating a new payment on page refresh / network retry!
+ * Validate idempotent reuse vs conflict for an existing orderId
  */
-async function createPayment({ nominal, orderId = null, customName, redirectUrl, webhookUrl, successTheme = null, useUniqueCode = true }) {
+function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl }) {
+    const scopeMismatch = existing.authScope && authScope && existing.authScope !== authScope;
+    const amountMismatch = existing.baseAmount !== baseAmount;
+    const webhookMismatch = webhookUrl && existing.webhookUrl && existing.webhookUrl !== webhookUrl;
+
+    if (scopeMismatch || amountMismatch || webhookMismatch) {
+        const err = new Error('order_id sudah digunakan dengan nominal, parameter, atau otorisasi yang berbeda');
+        err.statusCode = 409;
+        err.code = 'ORDER_ID_CONFLICT';
+        throw err;
+    }
+}
+
+/**
+ * Create dynamic payment transaction with IDEMPOTENCY check & concurrency lock
+ * Prevents creating a new payment on page refresh / network retry / parallel race!
+ */
+async function createPayment({ nominal, orderId = null, customName, redirectUrl, webhookUrl, successTheme = null, useUniqueCode = true, authScope = null }) {
     const baseAmount = parseInt(nominal, 10);
     if (isNaN(baseAmount) || baseAmount < 50) {
         throw new Error('Nominal tidak valid (Minimal Rp 50)');
     }
 
-    // 1. IDEMPOTENCY CHECK:
-    // If orderId is supplied and exists, reuse it to prevent duplicate payments on refresh!
-    if (orderId) {
-        const existing = findByOrderId(orderId);
-        if (existing) {
-            // If still pending and not expired, return existing
-            if (existing.status === 'PENDING' && new Date() < existing.expiresAt) {
-                console.log(`[PaymentStore] Idempotency Hit: Returning existing PENDING payment ${existing.id} for order ${orderId}`);
-                return existing;
+    const runCreation = async () => {
+        // 1. IDEMPOTENCY CHECK:
+        // If orderId is supplied and exists, reuse it ONLY if parameters & authScope match!
+        if (orderId) {
+            const existing = findByOrderId(orderId);
+            if (existing) {
+                if ((existing.status === 'PENDING' && new Date() < existing.expiresAt) || existing.status === 'PAID') {
+                    checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl });
+                    console.log(`[PaymentStore] Idempotency Hit: Returning existing ${existing.status} payment ${existing.id} for order ${orderId}`);
+                    return existing;
+                }
             }
-            // If already paid, return existing
-            if (existing.status === 'PAID') {
-                console.log(`[PaymentStore] Idempotency Hit: Order ${orderId} is already PAID (${existing.id})`);
-                return existing;
-            }
+        }
+
+        let uniqueCode = 0;
+        let totalAmount = baseAmount;
+
+        if (useUniqueCode) {
+            const pendingAmounts = Array.from(activePayments.values())
+                .filter(p => p.status === 'PENDING')
+                .map(p => p.totalAmount);
+            const gen = generateUniqueAmount(baseAmount, pendingAmounts);
+            uniqueCode = gen.uniqueCode;
+            totalAmount = gen.totalAmount;
+        }
+
+        // Generate dynamic QRIS
+        const qrisResult = await gopayClient.createDynamicQRIS(totalAmount);
+        // Standard Enterprise UUID (e.g. 68fe4f26-dda7-11f1-9ba3-cee239a73494)
+        const paymentId = crypto.randomUUID();
+        const finalOrderId = orderId || paymentId;
+
+        // Generate Base64 QR Image
+        const qrBuffer = await generateQRBuffer(qrisResult.qris_code);
+        const qrImage = `data:image/png;base64,${qrBuffer.toString('base64')}`;
+
+        const timeoutMinutes = parseInt(process.env.TRANSACTION_TIMEOUT_MINUTES || '10', 10);
+        const now = new Date();
+        const expiresAt = new Date(now.getTime() + timeoutMinutes * 60 * 1000);
+
+        const payment = {
+            id: paymentId,
+            orderId: finalOrderId,
+            trxId: qrisResult.trx_id,
+            baseAmount,
+            uniqueCode,
+            totalAmount,
+            customName: customName || `Pembayaran ${process.env.STORE_NAME || 'YuriDev'}`,
+            redirectUrl: redirectUrl || null,
+            webhookUrl: webhookUrl || null,
+            webhookSent: false,
+            successTheme: successTheme || process.env.DEFAULT_SUCCESS_THEME || 'anime',
+            authScope: authScope || null,
+            qrisCode: qrisResult.qris_code,
+            qrImage,
+            status: 'PENDING',
+            createdAt: now,
+            expiresAt,
+            paidAt: null,
+            transaction: null
+        };
+
+        // Save in memory
+        activePayments.set(paymentId, payment);
+
+        // Persist in SQLite
+        try {
+            const insertStmt = db.db.prepare(`
+                INSERT INTO yuripay_payments 
+                (id, order_id, trx_id, base_amount, unique_code, total_amount, custom_name, redirect_url, webhook_url, success_theme, auth_scope, qris_code, qr_image, status, webhook_sent, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            `);
+            insertStmt.run(
+                paymentId,
+                finalOrderId,
+                payment.trxId,
+                baseAmount,
+                uniqueCode,
+                totalAmount,
+                payment.customName,
+                payment.redirectUrl,
+                payment.webhookUrl,
+                payment.successTheme,
+                payment.authScope,
+                payment.qrisCode,
+                payment.qrImage,
+                'PENDING',
+                now.toISOString(),
+                expiresAt.toISOString()
+            );
+        } catch (e) {
+            console.error('[PaymentStore] Save DB error:', e.message);
+        }
+
+        try {
+            systemLogger.logPayment('PAYMENT_CREATED', `Tagihan pembayaran dibuat sebesar Rp ${totalAmount.toLocaleString('id-ID')} (${finalOrderId})`, 'INFO', {
+                id: paymentId,
+                orderId: finalOrderId,
+                baseAmount,
+                uniqueCode,
+                totalAmount,
+                customName: payment.customName
+            });
+        } catch (e) {}
+
+        return payment;
+    };
+
+    if (!orderId) {
+        return runCreation();
+    }
+
+    // Serialize concurrent requests for the same order_id
+    const inFlight = pendingOrderCreations.get(orderId);
+    if (inFlight) {
+        await inFlight.catch(() => {});
+        const existingAfterWait = findByOrderId(orderId);
+        if (existingAfterWait && ((existingAfterWait.status === 'PENDING' && new Date() < existingAfterWait.expiresAt) || existingAfterWait.status === 'PAID')) {
+            checkIdempotencyConflict(existingAfterWait, { baseAmount, authScope, webhookUrl });
+            return existingAfterWait;
         }
     }
 
-    let uniqueCode = 0;
-    let totalAmount = baseAmount;
-
-    if (useUniqueCode) {
-        const pendingAmounts = Array.from(activePayments.values())
-            .filter(p => p.status === 'PENDING')
-            .map(p => p.totalAmount);
-        const gen = generateUniqueAmount(baseAmount, pendingAmounts);
-        uniqueCode = gen.uniqueCode;
-        totalAmount = gen.totalAmount;
-    }
-
-    // Generate dynamic QRIS
-    const qrisResult = await gopayClient.createDynamicQRIS(totalAmount);
-    // Standard Enterprise UUID (e.g. 68fe4f26-dda7-11f1-9ba3-cee239a73494)
-    const paymentId = crypto.randomUUID();
-    const finalOrderId = orderId || paymentId;
-
-    // Generate Base64 QR Image
-    const qrBuffer = await generateQRBuffer(qrisResult.qris_code);
-    const qrImage = `data:image/png;base64,${qrBuffer.toString('base64')}`;
-
-    const timeoutMinutes = parseInt(process.env.TRANSACTION_TIMEOUT_MINUTES || '10', 10);
-    const now = new Date();
-    const expiresAt = new Date(now.getTime() + timeoutMinutes * 60 * 1000);
-
-    const payment = {
-        id: paymentId,
-        orderId: finalOrderId,
-        trxId: qrisResult.trx_id,
-        baseAmount,
-        uniqueCode,
-        totalAmount,
-        customName: customName || `Pembayaran ${process.env.STORE_NAME || 'YuriDev'}`,
-        redirectUrl: redirectUrl || null,
-        webhookUrl: webhookUrl || null,
-        webhookSent: false,
-        successTheme: successTheme || process.env.DEFAULT_SUCCESS_THEME || 'anime',
-        qrisCode: qrisResult.qris_code,
-        qrImage,
-        status: 'PENDING',
-        createdAt: now,
-        expiresAt,
-        paidAt: null,
-        transaction: null
-    };
-
-    // Save in memory
-    activePayments.set(paymentId, payment);
-
-    // Persist in SQLite
+    const creationPromise = runCreation();
+    pendingOrderCreations.set(orderId, creationPromise);
     try {
-        const insertStmt = db.db.prepare(`
-            INSERT INTO yuripay_payments 
-            (id, order_id, trx_id, base_amount, unique_code, total_amount, custom_name, redirect_url, webhook_url, success_theme, qris_code, qr_image, status, webhook_sent, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-        `);
-        insertStmt.run(
-            paymentId,
-            finalOrderId,
-            payment.trxId,
-            baseAmount,
-            uniqueCode,
-            totalAmount,
-            payment.customName,
-            payment.redirectUrl,
-            payment.webhookUrl,
-            payment.successTheme,
-            payment.qrisCode,
-            payment.qrImage,
-            'PENDING',
-            now.toISOString(),
-            expiresAt.toISOString()
-        );
-    } catch (e) {
-        console.error('[PaymentStore] Save DB error:', e.message);
+        return await creationPromise;
+    } finally {
+        pendingOrderCreations.delete(orderId);
     }
-
-    try {
-        systemLogger.logPayment('PAYMENT_CREATED', `Tagihan pembayaran dibuat sebesar Rp ${totalAmount.toLocaleString('id-ID')} (${finalOrderId})`, 'INFO', {
-            id: paymentId,
-            orderId: finalOrderId,
-            baseAmount,
-            uniqueCode,
-            totalAmount,
-            customName: payment.customName
-        });
-    } catch (e) {}
-
-    return payment;
 }
 
 /**
@@ -517,7 +568,6 @@ function sanitizePublic(payment, baseUrl = '') {
         status: payment.status,
         success_theme: payment.successTheme || payment.success_theme || process.env.DEFAULT_SUCCESS_THEME || 'anime',
         redirect_url: payment.redirectUrl || payment.redirect_url || null,
-        webhook_url: payment.webhookUrl || payment.webhook_url || null,
         transparency: {
             subtotal: baseAmt,
             qris_fee: 0,

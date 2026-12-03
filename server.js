@@ -1,5 +1,6 @@
 require('./env-loader');
 
+const crypto = require('crypto');
 const express = require('express');
 const session = require('express-session');
 const cors = require('cors');
@@ -40,7 +41,7 @@ function getClientProtocol(req) {
  * Resolve Public Customer Checkout Gateway Base URL
  * Intelligently handles custom domains, reverse proxies (Nginx/Cloudflare/cPanel), and localhost
  */
-function getPaymentBaseUrl(req) {
+function getPaymentBaseUrl() {
     if (process.env.PAYMENT_BASE_URL) {
         return process.env.PAYMENT_BASE_URL.replace(/\/$/, '');
     }
@@ -50,46 +51,17 @@ function getPaymentBaseUrl(req) {
     if (process.env.APP_URL) {
         return process.env.APP_URL.replace(/\/$/, '');
     }
-
-    const proto = getClientProtocol(req);
-    const hostHeader = req.get('x-forwarded-host') || req.get('host') || 'localhost';
-    const hostWithoutPort = hostHeader.split(':')[0];
-    const incomingPort = hostHeader.includes(':') ? hostHeader.split(':')[1] : null;
-
-    const isLocalhost = hostWithoutPort === 'localhost' || hostWithoutPort === '127.0.0.1' || hostWithoutPort === '::1';
-    const isRawIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostWithoutPort);
-
-    // If request comes through a real domain name (production reverse proxy like pay.merchant.com)
-    if (!isLocalhost && !isRawIp) {
-        if (incomingPort && incomingPort !== '80' && incomingPort !== '443') {
-            return `${proto}://${hostWithoutPort}:${incomingPort}`;
-        }
-        return `${proto}://${hostWithoutPort}`;
-    }
-
-    // Local / direct IP development
-    const port = PAYMENT_PORT ? `:${PAYMENT_PORT}` : '';
-    return `${proto}://${hostWithoutPort}${port}`;
+    return `http://localhost:${PAYMENT_PORT}`;
 }
 
 /**
  * Resolve Internal Admin Dashboard Base URL
  */
-function getDashboardBaseUrl(req) {
+function getDashboardBaseUrl() {
     if (process.env.DASHBOARD_BASE_URL) {
         return process.env.DASHBOARD_BASE_URL.replace(/\/$/, '');
     }
-    const proto = getClientProtocol(req);
-    const hostHeader = req.get('x-forwarded-host') || req.get('host') || 'localhost';
-    const hostWithoutPort = hostHeader.split(':')[0];
-    const isLocalhost = hostWithoutPort === 'localhost' || hostWithoutPort === '127.0.0.1' || hostWithoutPort === '::1';
-    const isRawIp = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostWithoutPort);
-
-    if (!isLocalhost && !isRawIp) {
-        return `${proto}://${hostWithoutPort}`;
-    }
-    const port = DASHBOARD_PORT ? `:${DASHBOARD_PORT}` : '';
-    return `${proto}://${hostWithoutPort}${port}`;
+    return `http://localhost:${DASHBOARD_PORT}`;
 }
 
 function formatRupiah(number) {
@@ -105,6 +77,22 @@ const paymentApp = express();
 // Disable x-powered-by to prevent server fingerprinting
 dashboardApp.disable('x-powered-by');
 paymentApp.disable('x-powered-by');
+
+const trustProxyEnabled = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
+if (trustProxyEnabled) {
+    dashboardApp.set('trust proxy', 1);
+    paymentApp.set('trust proxy', 1);
+}
+
+/**
+ * Resolve client IP safely (only honors X-Forwarded-For when TRUST_PROXY is explicitly enabled)
+ */
+function getClientIp(req) {
+    if (trustProxyEnabled && req.ip) {
+        return req.ip;
+    }
+    return req.socket?.remoteAddress || req.ip || 'unknown';
+}
 
 // Check if running in a Serverless environment (Vercel, AWS Lambda, Netlify)
 const isServerless = !!(
@@ -159,7 +147,7 @@ function createRateLimiter({ windowMs, maxRequests, message }) {
     }, 5 * 60 * 1000).unref();
 
     return function rateLimitMiddleware(req, res, next) {
-        const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+        const ip = getClientIp(req);
         const now = Date.now();
         const record = hits.get(ip);
 
@@ -225,8 +213,19 @@ dashboardApp.use(session({
 
 // Admin Authentication Guard Middleware
 function requireAdminAuth(req, res, next) {
-    if (req.session && req.session.isAdmin) {
+    if (
+        req.session &&
+        req.session.isAdmin &&
+        req.session.credentialVersion &&
+        req.session.credentialVersion === adminAuth.getCredentialVersion()
+    ) {
         return next();
+    }
+    if (req.session && req.session.isAdmin) {
+        req.session.destroy(() => {});
+    }
+    if (req.path.startsWith('/api/')) {
+        return res.status(401).json({ success: false, error: 'UNAUTHORIZED', message: 'Sesi admin tidak valid atau telah kedaluwarsa.' });
     }
     res.redirect('/login');
 }
@@ -307,29 +306,45 @@ async function handleCreatePayment(req, res) {
             customName = orderId ? `Pesanan ${orderId}` : `Pembayaran ${currentStoreName}`;
         }
 
-        // 4. URL Validation (must be http:// or https:// if provided)
+        // 4. Strict URL Validation (must be valid http:// or https:// without raw HTML/script chars)
+        const validateSafeHttpUrl = (rawUrl, fieldName) => {
+            const trimmed = String(rawUrl).trim();
+            if (/[\s<>"'`\x00-\x1F\x7F]/.test(trimmed)) {
+                throw new Error(`${fieldName} mengandung karakter tidak valid`);
+            }
+            let parsed;
+            try {
+                parsed = new URL(trimmed);
+            } catch {
+                throw new Error(`${fieldName} harus berupa URL valid berawalan http:// atau https://`);
+            }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                throw new Error(`${fieldName} harus berupa URL valid berawalan http:// atau https://`);
+            }
+            return parsed.toString();
+        };
+
         if (redirectUrl) {
-            redirectUrl = String(redirectUrl).trim();
-            if (!/^https?:\/\//i.test(redirectUrl)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'redirect_url harus berupa URL valid berawalan http:// atau https://'
-                });
+            try {
+                redirectUrl = validateSafeHttpUrl(redirectUrl, 'redirect_url');
+            } catch (urlErr) {
+                return res.status(400).json({ success: false, message: urlErr.message });
             }
         }
 
         if (webhookUrl) {
-            webhookUrl = String(webhookUrl).trim();
-            if (!/^https?:\/\//i.test(webhookUrl)) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'webhook_url harus berupa URL valid berawalan http:// atau https://'
-                });
+            try {
+                webhookUrl = validateSafeHttpUrl(webhookUrl, 'webhook_url');
+            } catch (urlErr) {
+                return res.status(400).json({ success: false, message: urlErr.message });
             }
         }
 
         const rawSuccessTheme = req.body.success_theme || req.body.successTheme || DEFAULT_SUCCESS_THEME;
         const successTheme = String(rawSuccessTheme).toLowerCase() === 'default' ? 'default' : 'anime';
+        const authScope = isSessionAdmin
+            ? 'session_admin'
+            : `${authType}:${crypto.createHash('sha256').update(String(token)).digest('hex').slice(0, 12)}`;
 
         // Idempotency: If order_id exists and payment is already created,
         // it returns the exact existing payment rather than creating a new one!
@@ -340,7 +355,8 @@ async function handleCreatePayment(req, res) {
             redirectUrl,
             webhookUrl,
             successTheme,
-            useUniqueCode
+            useUniqueCode,
+            authScope
         });
 
         const baseUrl = getPaymentBaseUrl(req);
@@ -355,6 +371,13 @@ async function handleCreatePayment(req, res) {
             data: publicData
         });
     } catch (err) {
+        if (err && err.statusCode === 409) {
+            return res.status(409).json({
+                success: false,
+                error: err.code || 'ORDER_ID_CONFLICT',
+                message: err.message
+            });
+        }
         console.error('[API Create Payment] Error:', err.message);
         res.status(500).json({ success: false, message: 'Gagal membuat tagihan pembayaran' });
     }
@@ -381,7 +404,7 @@ dashboardApp.get('/login', (req, res) => {
 // Login Form Submit (Rate Limited to prevent brute force & verified by adminAuth)
 dashboardApp.post('/login', loginRateLimiter, (req, res) => {
     const { email, password } = req.body;
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
     const userAgent = req.headers['user-agent'] || 'unknown';
 
     const authResult = adminAuth.verifyLogin(email, password, { ip: clientIp, userAgent });
@@ -389,6 +412,7 @@ dashboardApp.post('/login', loginRateLimiter, (req, res) => {
     if (authResult.success) {
         req.session.isAdmin = true;
         req.session.adminEmail = authResult.email;
+        req.session.credentialVersion = adminAuth.getCredentialVersion();
         return res.redirect('/');
     }
 
@@ -403,7 +427,7 @@ dashboardApp.post('/login', loginRateLimiter, (req, res) => {
 
 // Logout
 dashboardApp.get('/logout', (req, res) => {
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
     const userAgent = req.headers['user-agent'] || 'unknown';
     if (req.session && req.session.adminEmail) {
         adminAuth.recordAuditLog({
@@ -765,7 +789,7 @@ dashboardApp.post('/api/test-webhook-dispatch', requireAdminAuth, async (req, re
 // Admin Credentials Management API (Manual Email & Password setup)
 dashboardApp.post('/api/admin/change-credentials', requireAdminAuth, (req, res) => {
     const { current_password, new_email, new_password, confirm_password } = req.body;
-    const clientIp = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
     const userAgent = req.headers['user-agent'] || 'unknown';
 
     const result = adminAuth.updateCredentials({
@@ -776,11 +800,10 @@ dashboardApp.post('/api/admin/change-credentials', requireAdminAuth, (req, res) 
     }, { ip: clientIp, userAgent });
 
     if (result.success) {
-        if (result.email) {
-            req.session.adminEmail = result.email;
-        }
         systemLogger.logActivity('CHANGE_CREDENTIALS', 'Admin berhasil memperbarui kredensial akun', { email: result.email }, req);
-        return res.json({ success: true, message: result.message, email: result.email });
+        return req.session.destroy(() => {
+            res.json({ success: true, message: result.message, email: result.email, reauth_required: true });
+        });
     }
     systemLogger.logAuth('CHANGE_CREDENTIALS_FAILED', result.message, 'WARNING', req);
     return res.status(400).json({ success: false, message: result.message });
@@ -1005,18 +1028,29 @@ dashboardApp.use((err, req, res, next) => {
 // ----------------------------------------------------
 // START SERVERS ON BOTH PORTS
 // ----------------------------------------------------
-dashboardApp.listen(DASHBOARD_PORT, () => {
-    console.log('================================================================');
-    console.log(`📊 ${APP_NAME} DASHBOARD & KASIR: http://localhost:${DASHBOARD_PORT}`);
-    console.log(`🔐 Admin: ${adminAuth.getAdminEmail()} (PBKDF2 Password Protected)`);
-    console.log(`🏬 Merchant: ${STORE_NAME} | Keamanan Port Terisolasi`);
-    console.log('================================================================');
-    systemLogger.logSystem('SERVER_START', `${APP_NAME} Dashboard berjalan pada port ${DASHBOARD_PORT}`, 'SUCCESS');
-});
+if (require.main === module) {
+    dashboardApp.listen(DASHBOARD_PORT, () => {
+        console.log('================================================================');
+        console.log(`📊 ${APP_NAME} DASHBOARD & KASIR: http://localhost:${DASHBOARD_PORT}`);
+        console.log(`🔐 Admin: ${adminAuth.getAdminEmail()} (PBKDF2 Password Protected)`);
+        console.log(`🏬 Merchant: ${STORE_NAME} | Keamanan Port Terisolasi`);
+        console.log('================================================================');
+        systemLogger.logSystem('SERVER_START', `${APP_NAME} Dashboard berjalan pada port ${DASHBOARD_PORT}`, 'SUCCESS');
+    });
 
-paymentApp.listen(PAYMENT_PORT, () => {
-    console.log('================================================================');
-    console.log(`💳 ${APP_NAME} CUSTOMER GATEWAY: http://localhost:${PAYMENT_PORT}/payment/:uuid`);
-    console.log(`🔐 Port Customer Terpisah (Bebas dari Bocoran Token/Rahasia)`);
-    console.log('================================================================');
-});
+    paymentApp.listen(PAYMENT_PORT, () => {
+        console.log('================================================================');
+        console.log(`💳 ${APP_NAME} CUSTOMER GATEWAY: http://localhost:${PAYMENT_PORT}/payment/:uuid`);
+        console.log(`🔐 Port Customer Terpisah (Bebas dari Bocoran Token/Rahasia)`);
+        console.log('================================================================');
+    });
+}
+
+module.exports = {
+    dashboardApp,
+    paymentApp,
+    getPaymentBaseUrl,
+    getDashboardBaseUrl,
+    getClientIp,
+    createRateLimiter
+};

@@ -45,6 +45,26 @@ function writeSetting(key, value) {
     } catch (e) {}
 }
 
+const DISALLOWED_KEYS = new Set([
+    'pk_live_change_me_or_generate_in_dashboard',
+    'sk_live_change_me_or_generate_in_dashboard',
+    'yuripay_live_key_9981248712',
+    'YOUR_GOPAY_API_KEY'
+]);
+
+function isAllowedKey(val) {
+    if (!val || typeof val !== 'string') return false;
+    const trimmed = val.trim();
+    return trimmed.length >= 16 && !DISALLOWED_KEYS.has(trimmed);
+}
+
+function timingSafeKeyEqual(a, b) {
+    if (!isAllowedKey(a) || !isAllowedKey(b)) return false;
+    const da = crypto.createHash('sha256').update(a.trim()).digest();
+    const dbDigest = crypto.createHash('sha256').update(b.trim()).digest();
+    return crypto.timingSafeEqual(da, dbDigest);
+}
+
 /**
  * Generate cryptographically secure random API key with prefix
  */
@@ -61,19 +81,15 @@ function initApiKeys() {
     let secKey = readSetting('api_secret_key');
     let rotatedAt = readSetting('api_keys_rotated_at');
 
-    if (!secKey) {
-        secKey = process.env.API_SECRET_KEY || process.env.API_KEY;
-        if (!secKey || !secKey.startsWith('sk_')) {
-            secKey = generateKey('sk_live');
-        }
+    if (!isAllowedKey(secKey)) {
+        const envSec = [process.env.API_SECRET_KEY, process.env.API_KEY].find(isAllowedKey);
+        secKey = envSec && envSec.startsWith('sk_') ? envSec : generateKey('sk_live');
         writeSetting('api_secret_key', secKey);
     }
 
-    if (!pubKey) {
-        pubKey = process.env.API_PUBLIC_KEY;
-        if (!pubKey || !pubKey.startsWith('pk_')) {
-            pubKey = generateKey('pk_live');
-        }
+    if (!isAllowedKey(pubKey)) {
+        const envPub = isAllowedKey(process.env.API_PUBLIC_KEY) ? process.env.API_PUBLIC_KEY : null;
+        pubKey = envPub && envPub.startsWith('pk_') ? envPub : generateKey('pk_live');
         writeSetting('api_public_key', pubKey);
     }
 
@@ -141,21 +157,25 @@ function extractToken(req) {
  * Validate token against Secret Key (Full backend administrative privileges)
  */
 function isSecretKeyValid(token) {
-    if (!token) return false;
+    if (!isAllowedKey(token)) return false;
     const { secretKey } = getApiKeys();
     const envKey = process.env.API_KEY;
     const envSecret = process.env.API_SECRET_KEY;
-    return token === secretKey || token === envKey || token === envSecret;
+    return (
+        timingSafeKeyEqual(token, secretKey) ||
+        timingSafeKeyEqual(token, envKey) ||
+        timingSafeKeyEqual(token, envSecret)
+    );
 }
 
 /**
  * Validate token against Public Key (Client-side / checkout privileges)
  */
 function isPublicKeyValid(token) {
-    if (!token) return false;
+    if (!isAllowedKey(token)) return false;
     const { publicKey } = getApiKeys();
     const envPublic = process.env.API_PUBLIC_KEY;
-    return token === publicKey || token === envPublic;
+    return timingSafeKeyEqual(token, publicKey) || timingSafeKeyEqual(token, envPublic);
 }
 
 /**

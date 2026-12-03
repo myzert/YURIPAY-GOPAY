@@ -28,6 +28,16 @@ class GoPayClient {
         }
     }
 
+    async checkHealth() {
+        if (!sessionManager) return false;
+        try {
+            const headers = await sessionManager.getValidHeaders();
+            return Boolean(headers);
+        } catch (e) {
+            return false;
+        }
+    }
+
     async createDynamicQRIS(amount) {
         const trxId = 'TRX-' + Math.random().toString(36).substring(2, 9).toUpperCase();
         const staticTemplate = this.staticQris;
@@ -77,7 +87,7 @@ class GoPayClient {
                     params: {
                         from: 0,
                         page_size: 25,
-                        statuses: 'SETTLEMENT,CAPTURE,REFUND,PARTIAL_REFUND',
+                        statuses: 'SETTLEMENT,CAPTURE',
                         payment_types: 'QRIS,GOPAY,OFFLINE_CREDIT_CARD,OFFLINE_DEBIT_CARD,CREDIT_CARD',
                         start_time: startTimeISO,
                         end_time: endTimeISO,
@@ -108,6 +118,11 @@ class GoPayClient {
             const rawTransactions = response.data?.transactions || response.data?.data?.transactions || response.data?.data || [];
 
             for (const tx of rawTransactions) {
+                const txStatus = String(tx.transaction_status || tx.status || '').toUpperCase();
+                if (txStatus && txStatus !== 'SETTLEMENT' && txStatus !== 'CAPTURE') {
+                    continue;
+                }
+
                 const rawAmount = parseInt(tx.gross_amount || tx.real_gross_amount || tx.amount?.value || tx.amount || 0, 10);
                 const txTimestamp = new Date(tx.transaction_time || tx.settlement_time || tx.created_at || 0).getTime();
                 const txId = tx.id || tx.order_id || tx.wallstreet_transaction_id;

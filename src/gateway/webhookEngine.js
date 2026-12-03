@@ -2,6 +2,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const db = require('../database/db');
 const systemLogger = require('./systemLogger');
+const apiKeyManager = require('./apiKeyManager');
 
 // Initialize SQLite table for webhook delivery logs
 function initWebhookTable() {
@@ -40,7 +41,12 @@ function formatMidtransDate(dateObj) {
  * Build 100% Midtrans-Compatible HTTP Notification Payload
  */
 function buildMidtransPayload(payment, transaction, statusCode = '200', transactionStatus = 'settlement') {
-    const serverKey = process.env.API_KEY || 'yuripay_live_key_9981248712';
+    const { secretKey } = apiKeyManager.getApiKeys();
+    const serverKey = [secretKey, process.env.API_SECRET_KEY, process.env.API_KEY]
+        .find(k => k && typeof k === 'string' && k.trim().length >= 16 && k !== 'sk_live_change_me_or_generate_in_dashboard' && k !== 'yuripay_live_key_9981248712');
+    if (!serverKey) {
+        throw new Error('Webhook signing key (API_SECRET_KEY / API_KEY) is not configured');
+    }
     const merchantId = process.env.GOPAY_MERCHANT_ID || 'G538138242';
     const orderId = payment.orderId || payment.customName || payment.id;
     const grossAmount = Number(payment.totalAmount || payment.total_amount || 0).toFixed(2);
@@ -185,5 +191,6 @@ function getWebhookLogs(limit = 15) {
 module.exports = {
     buildMidtransPayload,
     sendWebhook,
+    sendNotification: sendWebhook,
     getWebhookLogs
 };

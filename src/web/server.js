@@ -6,6 +6,11 @@ const expressLayouts = require('express-ejs-layouts');
 const dashboardRoutes = require('./routes/dashboard');
 
 function createWebServer() {
+    const sessionSecret = process.env.SESSION_SECRET;
+    if (!sessionSecret || sessionSecret.trim().length < 32 || sessionSecret === 'super_secret_gopay_merchant_key_892374') {
+        throw new Error('SESSION_SECRET environment variable must be set to a secure random string (>= 32 chars)');
+    }
+
     const app = express();
 
     app.set('views', path.join(__dirname, 'views'));
@@ -19,10 +24,14 @@ function createWebServer() {
     app.use(express.static(path.join(__dirname, 'public')));
 
     app.use(session({
-        secret: process.env.SESSION_SECRET || 'super_secret_gopay_merchant_key_892374',
+        secret: sessionSecret,
         resave: false,
         saveUninitialized: false,
-        cookie: { maxAge: 24 * 60 * 60 * 1000 } // 24 hours
+        cookie: {
+            maxAge: 24 * 60 * 60 * 1000, // 24 hours
+            httpOnly: true,
+            sameSite: 'lax'
+        }
     }));
 
     // Pass session to views

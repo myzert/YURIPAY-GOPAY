@@ -4,6 +4,7 @@ const axios = require('axios');
 const db = require('../../database/db');
 const gopayClient = require('../../gateway/gopayClient');
 const gopayAuth = require('../../gateway/gopayAuth');
+const adminAuth = require('../../gateway/adminAuth');
 const { generateQRBuffer, generateDynamicQRIS, generateUniqueAmount } = require('../../gateway/qrisHelper');
 const { processOrderPayment, processTopupPayment, formatRupiah } = require('../../gateway/paymentChecker');
 
@@ -12,8 +13,15 @@ const qrisStore = new Map();
 
 // Auth Middleware for Admin Portal
 function requireAuth(req, res, next) {
-    if (req.session && req.session.isAdmin) {
+    if (
+        req.session &&
+        req.session.isAdmin &&
+        req.session.credentialVersion === adminAuth.getCredentialVersion()
+    ) {
         return next();
+    }
+    if (req.session && req.session.isAdmin) {
+        req.session.destroy(() => {});
     }
     return res.redirect('/login');
 }
@@ -21,8 +29,8 @@ function requireAuth(req, res, next) {
 // API Key Auth Middleware
 function apiKeyAuth(req, res, next) {
     const apiKey = req.headers['x-api-key'] || req.query.api_key || req.query.apikey || req.body?.api_key;
-    const configuredKey = db.getSetting('gopay_api_key', process.env.GOPAY_API_KEY || 'YOUR_GOPAY_API_KEY');
-    if (!apiKey || apiKey !== configuredKey) {
+    const configuredKey = db.getSetting('gopay_api_key', process.env.GOPAY_API_KEY || '');
+    if (!configuredKey || configuredKey === 'YOUR_GOPAY_API_KEY' || !apiKey || apiKey !== configuredKey) {
         return res.status(401).json({ success: false, message: 'Autentikasi Gagal: API Key tidak valid' });
     }
     next();
@@ -38,15 +46,17 @@ router.get('/login', (req, res) => {
 
 router.post('/login', (req, res) => {
     const { username, password } = req.body;
-    const adminUser = process.env.ADMIN_USERNAME || 'admin';
-    const adminPass = process.env.ADMIN_PASSWORD || 'adminstore123';
+    const clientIp = req.socket?.remoteAddress || 'unknown';
+    const userAgent = req.headers['user-agent'] || 'unknown';
 
-    if (username === adminUser && password === adminPass) {
+    const authResult = adminAuth.verifyLogin(username, password, { ip: clientIp, userAgent });
+    if (authResult.success) {
         req.session.isAdmin = true;
-        req.session.username = username;
+        req.session.username = authResult.email;
+        req.session.credentialVersion = adminAuth.getCredentialVersion();
         return res.redirect('/');
     }
-    res.render('login', { layout: false, error: 'Username atau password admin salah!' });
+    res.render('login', { layout: false, error: authResult.message || 'Username atau password admin salah!' });
 });
 
 router.get('/logout', (req, res) => {
