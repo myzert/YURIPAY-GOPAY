@@ -1,0 +1,17 @@
+.git/
+node_modules/
+package-lock.json
+.env
+.env.*
+!.env.example
+.GOPAY_SESI_JANGAN_DIHAPUS.json
+**/.GOPAY_SESI_JANGAN_DIHAPUS.json
+database/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+logs/
+tests/

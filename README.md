@@ -258,11 +258,17 @@ YuriPay memisahkan lalu lintas jaringan menjadi dua zona keamanan terisolasi:
 | :--- | :--- | :--- | :--- | :--- |
 | `DASHBOARD_PORT` | Integer | Ya | `3000` | Port listen internal dashboard kasir, admin, dan verifikasi mutasi. |
 | `PAYMENT_PORT` | Integer | Ya | `3001` | Port listen publik untuk checkout pelanggan (`/pay/:id`). |
+| `PAYMENT_BASE_URL` | String | Ya | `https://pay.domainanda.com` | URL domain publik checkout gateway (mencegah Host header injection). |
+| `DASHBOARD_BASE_URL` | String | Ya | `https://admin.domainanda.com` | URL domain internal admin dashboard. |
+| `PAYMENT_ROOT_REDIRECT_URL` | String | Ya | `https://tokosaya.com` | URL pengalihan root port publik untuk proteksi anti-scanner. |
+| `TRUST_PROXY` | Boolean | Tidak | `false` | Set `true` **hanya** jika berjalan di belakang reverse proxy (Nginx/Cloudflare) agar rate limiter membaca IP klien asli. |
 | `STORE_NAME` | String | Ya | `YuriDev` | Nama toko merchant yang tertera pada invoice. |
 | `APP_NAME` | String | Ya | `YURIPAY by myzert` | Nama resmi aplikasi payment gateway. |
 | `STORE_LOGO_URL` | String | Tidak | `https://tokosaya.com/logo.png` | URL / path gambar logo kustom merchant. |
 | `DEFAULT_SUCCESS_THEME`| String | Ya | `anime` | Tema default pembayaran: `anime` atau `default`. |
-| `API_KEY` | String | Ya | `yuripay_live_key_xxx` | Kunci server rahasia untuk kalkulasi signature SHA-512. |
+| `API_PUBLIC_KEY` | String | Ya | `pk_live_<random_hex>` | Kunci publik klien (minimal 16 karakter, bukan nilai contoh). |
+| `API_SECRET_KEY` | String | Ya | `sk_live_<random_hex>` | Kunci rahasia server untuk backend & signature webhook (minimal 16 karakter, bukan nilai contoh). |
+| `API_KEY` | String | Ya | `sk_live_<random_hex>` | Kunci server rahasia untuk kalkulasi signature SHA-512 (kompatibilitas legacy). |
 | `ADMIN_EMAIL` | String | Ya | `admin@example.com` | Email login panel kontrol kasir. |
 | `ADMIN_PASSWORD` | String | Ya | `your_secure_password` | Kata sandi login panel kontrol kasir. |
 | `SESSION_SECRET` | String | Ya | `random_secret_hash` | Kunci enkripsi cookie sesi Express. |
@@ -343,7 +349,7 @@ $notification = json_decode($rawPayload, true);
 $orderId = $notification['order_id'];
 $statusCode = $notification['status_code'];
 $grossAmount = $notification['gross_amount'];
-$serverKey = 'yuripay_live_key_9981248712'; // Sesuai API_KEY di .env
+$serverKey = getenv('API_SECRET_KEY') ?: getenv('API_KEY'); // Sesuai API_SECRET_KEY / API_KEY di .env (jangan hardcoded)
 
 $computedSignature = hash('sha512', $orderId . $statusCode . $grossAmount . $serverKey);
 
@@ -365,7 +371,8 @@ const crypto = require('crypto');
 
 app.post('/api/midtrans-webhook', (req, res) => {
     const { order_id, status_code, gross_amount, signature_key, transaction_status } = req.body;
-    const serverKey = process.env.API_KEY || 'yuripay_live_key_9981248712';
+    const serverKey = process.env.API_SECRET_KEY || process.env.API_KEY;
+    if (!serverKey) return res.status(500).json({ status: 'ERROR', message: 'API_SECRET_KEY not configured' });
 
     const rawString = `${order_id}${status_code}${gross_amount}${serverKey}`;
     const computedSignature = crypto.createHash('sha512').update(rawString).digest('hex');

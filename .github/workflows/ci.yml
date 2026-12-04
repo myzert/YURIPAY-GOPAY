@@ -21,5 +21,8 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
       - name: Run security regression tests
         run: npm test

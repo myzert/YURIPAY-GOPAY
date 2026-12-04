@@ -48,7 +48,7 @@ Payment Gateway QRIS Dinamis Mandiri untuk Merchant GoBiz / GoPay dengan format 
                     type: 'apiKey',
                     in: 'header',
                     name: 'x-api-key',
-                    description: 'API Server Key (default: yuripay_live_key_9981248712)'
+                    description: 'API Server Secret Key (sk_live_...)'
                 }
             },
             schemas: {

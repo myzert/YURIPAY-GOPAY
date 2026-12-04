@@ -306,10 +306,12 @@ async function saveManualSession(rawInput, formattedPhone = '', customMerchantId
  */
 function saveSession(data) {
     try {
-        // Save to src/gateway/.GOPAY_SESI_JANGAN_DIHAPUS.json
-        fs.writeFileSync(SESSION_FILE_GATEWAY, JSON.stringify(data, null, 2), 'utf8');
-        // Save to root directory .GOPAY_SESI_JANGAN_DIHAPUS.json
-        fs.writeFileSync(SESSION_FILE_ROOT, JSON.stringify(data, null, 2), 'utf8');
+        // Save to src/gateway/.GOPAY_SESI_JANGAN_DIHAPUS.json with restricted permissions (0600)
+        fs.writeFileSync(SESSION_FILE_GATEWAY, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(SESSION_FILE_GATEWAY, 0o600); } catch {}
+        // Save to root directory .GOPAY_SESI_JANGAN_DIHAPUS.json with restricted permissions (0600)
+        fs.writeFileSync(SESSION_FILE_ROOT, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+        try { fs.chmodSync(SESSION_FILE_ROOT, 0o600); } catch {}
         return true;
     } catch (e) {
         console.error('[GoPayAuth] Save session error:', e.message);
