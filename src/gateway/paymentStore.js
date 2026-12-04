@@ -19,6 +19,38 @@ const activePayments = new Map();
 // In-flight lock for concurrent order_id creation (prevents race-condition duplicates)
 const pendingOrderCreations = new Map();
 
+/**
+ * Minimum invoice amount in rupiah (MIN_NOMINAL).
+ */
+function getMinNominal() {
+    const n = parseInt(process.env.MIN_NOMINAL || '50', 10);
+    return Number.isFinite(n) && n > 0 ? n : 50;
+}
+
+/**
+ * How long the total of an EXPIRED invoice stays reserved (AMOUNT_REUSE_COOLDOWN_MINUTES).
+ * The QR of an expired invoice can still be paid, and such a late payment cannot be
+ * told apart from a payment for a newer invoice with the same total. Handing the
+ * amount out again right away would let the late payment settle somebody else's
+ * invoice. 0 disables the cooldown.
+ */
+function getAmountReuseCooldownMs() {
+    const minutes = parseFloat(process.env.AMOUNT_REUSE_COOLDOWN_MINUTES || '10');
+    return Number.isFinite(minutes) && minutes > 0 ? minutes * 60 * 1000 : 0;
+}
+
+// Delays between webhook delivery rounds after the first one failed. Each round
+// is one webhookEngine.sendWebhook call (which itself makes 3 quick attempts).
+const WEBHOOK_RETRY_DELAYS_MS = [
+    60 * 1000,
+    5 * 60 * 1000,
+    15 * 60 * 1000,
+    60 * 60 * 1000,
+    3 * 60 * 60 * 1000,
+    6 * 60 * 60 * 1000,
+    12 * 60 * 60 * 1000
+];
+
 // Initialize SQLite table for YuriPay transactions
 function initPaymentTable() {
     try {
@@ -66,6 +98,32 @@ function initPaymentTable() {
         } catch (backfillErr) {}
         if (!columns.includes('gopay_tx_id')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN gopay_tx_id TEXT;");
+        }
+        // Durable webhook delivery state: the event still owed to the merchant,
+        // how many delivery rounds failed, and when the next round is due.
+        if (!columns.includes('webhook_event')) {
+            db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN webhook_event TEXT;");
+        }
+        if (!columns.includes('webhook_attempts')) {
+            db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN webhook_attempts INTEGER DEFAULT 0;");
+        }
+        if (!columns.includes('webhook_next_at')) {
+            db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN webhook_next_at DATETIME;");
+        }
+
+        // Lookup indexes for the hot paths (poller, order_id idempotency, dashboard lists)
+        for (const ddl of [
+            "CREATE INDEX IF NOT EXISTS idx_payments_created_at ON yuripay_payments(created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_payments_order_id ON yuripay_payments(order_id, created_at);",
+            "CREATE INDEX IF NOT EXISTS idx_payments_pending ON yuripay_payments(created_at) WHERE status = 'PENDING';",
+            "CREATE INDEX IF NOT EXISTS idx_payments_expired_at ON yuripay_payments(expires_at) WHERE status = 'EXPIRED';",
+            "CREATE INDEX IF NOT EXISTS idx_payments_webhook_due ON yuripay_payments(webhook_next_at) WHERE webhook_sent = 0 AND webhook_event IS NOT NULL;"
+        ]) {
+            try {
+                db.db.exec(ddl);
+            } catch (idxErr) {
+                console.warn('[PaymentStore] Index notice:', idxErr.message);
+            }
         }
 
         // A single GoPay mutation can settle at most one invoice (survives restarts)
@@ -135,6 +193,8 @@ function mapRowToPayment(row) {
         redirectUrl: row.redirect_url,
         webhookUrl: row.webhook_url,
         webhookSent: !!row.webhook_sent,
+        webhookEvent: row.webhook_event || null,
+        webhookAttempts: row.webhook_attempts || 0,
         successTheme: row.success_theme || process.env.DEFAULT_SUCCESS_THEME || 'anime',
         qrisCode: row.qris_code,
         qrImage: row.qr_image,
@@ -190,11 +250,25 @@ function checkOrderOwnership(existing, authScope) {
     }
 }
 
-function getPendingTotals() {
-    const now = new Date();
-    return Array.from(activePayments.values())
-        .filter(p => p.status === 'PENDING' && now < p.expiresAt)
-        .map(p => p.totalAmount);
+/**
+ * Totals that must not be handed out to a new invoice: every invoice that can
+ * still be settled (PENDING, including one that is past its deadline but has
+ * not had its final mutation check yet) plus invoices that expired within the
+ * reuse cooldown. Read from the database so it also holds after a restart.
+ */
+function getReservedTotals() {
+    const cutoff = new Date(Date.now() - getAmountReuseCooldownMs()).toISOString();
+    try {
+        return db.db.prepare(
+            "SELECT total_amount FROM yuripay_payments WHERE status = 'PENDING' OR (status = 'EXPIRED' AND expires_at > ?)"
+        ).all(cutoff).map(r => r.total_amount);
+    } catch (e) {
+        console.error('[PaymentStore] getReservedTotals error:', e.message);
+        // Fall back to what is known in memory rather than reserving nothing
+        return Array.from(activePayments.values())
+            .filter(p => p.status === 'PENDING')
+            .map(p => p.totalAmount);
+    }
 }
 
 /**
@@ -203,8 +277,9 @@ function getPendingTotals() {
  */
 async function createPayment({ nominal, orderId = null, customName, redirectUrl, webhookUrl, successTheme = null, useUniqueCode = true, authScope = null }) {
     const baseAmount = parseInt(nominal, 10);
-    if (isNaN(baseAmount) || baseAmount < 50) {
-        throw new Error('Nominal tidak valid (Minimal Rp 50)');
+    const minNominal = getMinNominal();
+    if (isNaN(baseAmount) || baseAmount < minNominal) {
+        throw new Error(`Nominal tidak valid (Minimal Rp ${minNominal})`);
     }
 
     const runCreation = async () => {
@@ -247,14 +322,14 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
 
         let uniqueCode = 0;
         let totalAmount = baseAmount;
-        const pendingAmounts = getPendingTotals();
+        const reservedAmounts = getReservedTotals();
 
         if (useUniqueCode) {
-            const gen = generateUniqueAmount(baseAmount, pendingAmounts);
+            const gen = generateUniqueAmount(baseAmount, reservedAmounts);
             uniqueCode = gen.uniqueCode;
             totalAmount = gen.totalAmount;
-        } else if (pendingAmounts.includes(baseAmount)) {
-            const err = new Error('Sudah ada tagihan aktif dengan nominal yang sama persis. Gunakan kode unik atau tunggu tagihan tersebut selesai.');
+        } else if (reservedAmounts.includes(baseAmount)) {
+            const err = new Error('Nominal yang sama persis masih dipakai tagihan aktif atau tagihan yang baru saja kedaluwarsa. Gunakan kode unik atau coba lagi beberapa menit lagi.');
             err.statusCode = 409;
             err.code = 'AMOUNT_IN_USE';
             throw err;
@@ -416,9 +491,37 @@ function isGoPayTxClaimedByOther(txId, paymentId) {
 // GoPay cannot be reached, so a late-detected payment is not reported as expired.
 const EXPIRE_VERIFY_GRACE_MS = 30 * 60 * 1000;
 
+/**
+ * Values for the webhook queue columns when an invoice reaches a final state:
+ * the event owed to the merchant (if any) and when its first delivery is due.
+ */
+function webhookQueueFields(payment, event) {
+    const owed = !!payment.webhookUrl && !payment.webhookSent;
+    return owed ? [event, new Date().toISOString()] : [null, null];
+}
+
 function markExpired(payment) {
+    const [webhookEvent, webhookNextAt] = webhookQueueFields(payment, 'expire');
+    try {
+        const info = db.db.prepare(`
+            UPDATE yuripay_payments
+            SET status = 'EXPIRED', webhook_event = ?, webhook_attempts = 0, webhook_next_at = ?
+            WHERE id = ? AND status = 'PENDING'
+        `).run(webhookEvent, webhookNextAt, payment.id);
+        if (info && info.changes === 0) {
+            // Already settled or expired elsewhere: keep the persisted state
+            const fresh = db.db.prepare('SELECT * FROM yuripay_payments WHERE id = ?').get(payment.id);
+            if (fresh) Object.assign(payment, mapRowToPayment(fresh));
+            activePayments.delete(payment.id);
+            return;
+        }
+    } catch (e) {
+        console.error('[PaymentStore] Expire DB error:', e.message);
+        return;
+    }
+
     payment.status = 'EXPIRED';
-    updatePaymentStatus(payment.id, 'EXPIRED');
+    payment.webhookEvent = webhookEvent;
     activePayments.delete(payment.id);
 
     try {
@@ -429,12 +532,8 @@ function markExpired(payment) {
         });
     } catch (e) {}
 
-    if (payment.webhookUrl && !payment.webhookSent) {
-        payment.webhookSent = true;
-        markWebhookSent(payment.id);
-        webhookEngine.sendWebhook(payment, null, 'expire').catch(err => {
-            console.warn('[PaymentStore] Expire webhook error:', err.message);
-        });
+    if (webhookEvent) {
+        deliverWebhook(payment.id).catch(() => {});
     }
 }
 
@@ -450,19 +549,68 @@ function paidResponse(payment) {
 
 const statusChecksInFlight = new Map();
 
+// ----------------------------------------------------
+// Shared GoBiz mutation snapshot
+// ----------------------------------------------------
+// One mutation list answers "is it paid?" for every pending invoice, so it is
+// fetched once and reused instead of calling GoBiz once per invoice.
+let mutationSnapshot = null;
+let mutationFetchInFlight = null;
+// Start of the window needed to cover every pending invoice (kept by the poller)
+let oldestPendingSinceMs = null;
+
+/**
+ * @param {object} opts
+ * @param {number} opts.sinceMs - earliest transaction time the caller needs
+ * @param {number} [opts.maxAgeMs=0] - accept a snapshot fetched at most this long ago (0 = always fetch)
+ * @param {number} [opts.notBeforeMs=0] - the snapshot must have been fetched at or after this time
+ */
+function getMutationSnapshot({ sinceMs, maxAgeMs = 0, notBeforeMs = 0 }) {
+    const now = Date.now();
+    const minFetchedAt = Math.max(now - maxAgeMs, notBeforeMs);
+
+    if (maxAgeMs > 0) {
+        if (mutationSnapshot && mutationSnapshot.sinceMs <= sinceMs && mutationSnapshot.fetchedAt >= minFetchedAt) {
+            return Promise.resolve(mutationSnapshot);
+        }
+        if (mutationFetchInFlight && mutationFetchInFlight.sinceMs <= sinceMs && mutationFetchInFlight.startedAt >= minFetchedAt) {
+            return mutationFetchInFlight.promise;
+        }
+    }
+
+    const windowStartMs = oldestPendingSinceMs === null ? sinceMs : Math.min(sinceMs, oldestPendingSinceMs);
+    const flight = { sinceMs: windowStartMs, startedAt: now, promise: null };
+    flight.promise = gopayClient.fetchSettledTransactions(windowStartMs)
+        .then((snapshot) => {
+            mutationSnapshot = snapshot;
+            return snapshot;
+        })
+        .finally(() => {
+            if (mutationFetchInFlight === flight) mutationFetchInFlight = null;
+        });
+    mutationFetchInFlight = flight;
+    return flight.promise;
+}
+
 /**
  * Check payment status and verify with GoPay settlement
  * Auto-triggers Midtrans-compatible Webhook if PAID
+ *
+ * @param {string} paymentId
+ * @param {object} [opts]
+ * @param {object} [opts.snapshot] - mutation list already fetched by the caller
+ * @param {number} [opts.maxAgeMs] - accept a shared mutation list fetched at most this
+ *        long ago instead of calling GoBiz again (used by the public status endpoints)
  */
-function checkPaymentStatus(paymentId) {
+function checkPaymentStatus(paymentId, opts = {}) {
     const key = String(paymentId || '').trim();
     if (statusChecksInFlight.has(key)) return statusChecksInFlight.get(key);
-    const p = runStatusCheck(key).finally(() => statusChecksInFlight.delete(key));
+    const p = runStatusCheck(key, opts).finally(() => statusChecksInFlight.delete(key));
     statusChecksInFlight.set(key, p);
     return p;
 }
 
-async function runStatusCheck(paymentId) {
+async function runStatusCheck(paymentId, opts = {}) {
     const payment = getPayment(paymentId);
     if (!payment) {
         return { success: false, notFound: true, message: 'Tagihan tidak ditemukan' };
@@ -479,20 +627,32 @@ async function runStatusCheck(paymentId) {
     const now = new Date();
     const isExpired = now > payment.expiresAt;
 
-    // Always run a final mutation check before declaring an invoice expired.
+    // Always run a final mutation check before declaring an invoice expired:
+    // for an expired invoice the mutation list must be newer than its deadline.
+    const expiresAtMs = payment.expiresAt.getTime();
+    const sinceMs = Math.max(0, payment.createdAt.getTime() - gopayClient.MATCH_CLOCK_SKEW_MS);
+    const snapshot = opts.snapshot || await getMutationSnapshot({
+        sinceMs,
+        maxAgeMs: opts.maxAgeMs || 0,
+        notBeforeMs: isExpired ? expiresAtMs : 0
+    });
     const result = await gopayClient.checkPayment(payment.totalAmount, payment.createdAt, payment.trxId, {
-        isClaimed: (txId) => isGoPayTxClaimedByOther(txId, payment.id)
+        isClaimed: (txId) => isGoPayTxClaimedByOther(txId, payment.id),
+        snapshot
     });
 
     if (result.paid) {
         const txId = result.transaction?.transaction_id ? String(result.transaction.transaction_id) : null;
         const paidAt = new Date();
+        const [webhookEvent, webhookNextAt] = webhookQueueFields(payment, 'settlement');
         try {
+            // The owed webhook is queued in the same statement that settles the
+            // invoice, so a crash in between cannot lose the notification.
             const info = db.db.prepare(`
                 UPDATE yuripay_payments
-                SET status = 'PAID', transaction_data = ?, paid_at = ?, gopay_tx_id = ?
+                SET status = 'PAID', transaction_data = ?, paid_at = ?, gopay_tx_id = ?, webhook_event = ?, webhook_attempts = 0, webhook_next_at = ?
                 WHERE id = ? AND status = 'PENDING'
-            `).run(JSON.stringify(result.transaction), paidAt.toISOString(), txId, payment.id);
+            `).run(JSON.stringify(result.transaction), paidAt.toISOString(), txId, webhookEvent, webhookNextAt, payment.id);
             if (info.changes === 0) {
                 // Another worker already settled it; reload persisted state
                 const fresh = db.db.prepare('SELECT * FROM yuripay_payments WHERE id = ?').get(payment.id);
@@ -521,12 +681,9 @@ async function runStatusCheck(paymentId) {
             });
         } catch (e) {}
 
-        if (payment.webhookUrl && !payment.webhookSent) {
-            payment.webhookSent = true;
-            markWebhookSent(payment.id);
-            webhookEngine.sendWebhook(payment, result.transaction, 'settlement').catch(err => {
-                console.error('[PaymentStore] Webhook dispatch error:', err.message);
-            });
+        if (webhookEvent) {
+            payment.webhookEvent = webhookEvent;
+            deliverWebhook(payment.id).catch(() => {});
         }
 
         return paidResponse(payment);
@@ -534,7 +691,9 @@ async function runStatusCheck(paymentId) {
 
     if (isExpired) {
         const verificationFailed = !!result.error;
-        if (verificationFailed && now - payment.expiresAt < EXPIRE_VERIFY_GRACE_MS) {
+        // A list fetched before the deadline cannot rule out a last-second payment
+        const snapshotPredatesDeadline = !verificationFailed && snapshot.fetchedAt < expiresAtMs;
+        if (snapshotPredatesDeadline || (verificationFailed && now - payment.expiresAt < EXPIRE_VERIFY_GRACE_MS)) {
             return {
                 success: true,
                 paid: false,
@@ -555,7 +714,9 @@ async function runStatusCheck(paymentId) {
         success: true,
         paid: false,
         status: 'PENDING',
-        message: result.message || 'Menunggu pembayaran transfer'
+        // Verification errors describe the gateway's own GoBiz session; they are
+        // not shown to whoever polls this (public) status.
+        message: result.error ? 'Menunggu pembayaran transfer' : (result.message || 'Menunggu pembayaran transfer')
     };
 }
 
@@ -570,18 +731,34 @@ async function pollPendingPayments() {
     if (pollerRunning) return;
     pollerRunning = true;
     try {
-        const rows = db.db.prepare("SELECT id FROM yuripay_payments WHERE status = 'PENDING' ORDER BY created_at ASC").all();
-        for (const { id } of rows) {
-            try {
-                await checkPaymentStatus(id);
-            } catch (e) {
-                console.warn('[PaymentStore] Poller check error:', e.message);
+        const rows = db.db.prepare("SELECT id, created_at FROM yuripay_payments WHERE status = 'PENDING' ORDER BY created_at ASC").all();
+        if (rows.length > 0) {
+            // One mutation fetch per cycle covers every pending invoice
+            let oldestMs = Infinity;
+            for (const row of rows) {
+                const createdMs = new Date(row.created_at).getTime();
+                if (Number.isFinite(createdMs) && createdMs < oldestMs) oldestMs = createdMs;
             }
+            if (!Number.isFinite(oldestMs)) oldestMs = Date.now() - 24 * 3600 * 1000;
+            oldestPendingSinceMs = Math.max(0, oldestMs - gopayClient.MATCH_CLOCK_SKEW_MS);
+
+            const snapshot = await getMutationSnapshot({ sinceMs: oldestPendingSinceMs, maxAgeMs: 0 });
+            for (const { id } of rows) {
+                try {
+                    await checkPaymentStatus(id, { snapshot });
+                } catch (e) {
+                    console.warn('[PaymentStore] Poller check error:', e.message);
+                }
+            }
+        } else {
+            oldestPendingSinceMs = null;
         }
         // Drop settled entries from the in-memory cache
         for (const [id, p] of activePayments.entries()) {
             if (p.status !== 'PENDING') activePayments.delete(id);
         }
+        // Webhooks whose retry time has come (delivered in the background)
+        retryDueWebhooks();
     } catch (e) {
         console.error('[PaymentStore] Poller error:', e.message);
     } finally {
@@ -601,30 +778,93 @@ function stopPaymentPoller() {
     pollerTimer = null;
 }
 
-function updatePaymentStatus(paymentId, status, transaction = null, paidAt = null) {
+// ----------------------------------------------------
+// Durable webhook delivery
+// ----------------------------------------------------
+// An invoice that reaches PAID / EXPIRED with a webhook_url gets webhook_event
+// set in the same UPDATE. The event stays queued until a delivery succeeds
+// (webhook_sent = 1), so a merchant outage or a restart of this process does
+// not lose the notification. Delivery is at-least-once: merchants must treat a
+// repeated notification for the same order_id as a no-op.
+const webhookDeliveriesInFlight = new Map();
+
+function deliverWebhook(paymentId) {
+    if (webhookDeliveriesInFlight.has(paymentId)) return webhookDeliveriesInFlight.get(paymentId);
+    const p = runWebhookDelivery(paymentId).finally(() => webhookDeliveriesInFlight.delete(paymentId));
+    webhookDeliveriesInFlight.set(paymentId, p);
+    return p;
+}
+
+async function runWebhookDelivery(paymentId) {
+    let row;
     try {
-        const stmt = db.db.prepare(`
-            UPDATE yuripay_payments 
-            SET status = ?, transaction_data = ?, paid_at = ?
-            WHERE id = ? AND status = 'PENDING'
-        `);
-        stmt.run(
-            status,
-            transaction ? JSON.stringify(transaction) : null,
-            paidAt ? paidAt.toISOString() : null,
-            paymentId
-        );
+        row = db.db.prepare('SELECT * FROM yuripay_payments WHERE id = ?').get(paymentId);
     } catch (e) {
-        console.error('[PaymentStore] Update DB error:', e.message);
+        console.error('[PaymentStore] Webhook load error:', e.message);
+        return { delivered: false };
+    }
+    if (!row || row.webhook_sent || !row.webhook_event || !row.webhook_url) {
+        return { delivered: false, skipped: true };
+    }
+
+    const payment = mapRowToPayment(row);
+    let delivered = false;
+    try {
+        const result = await webhookEngine.sendWebhook(payment, payment.transaction, row.webhook_event);
+        delivered = !!(result && result.success);
+    } catch (err) {
+        console.warn(`[PaymentStore] Webhook ${row.webhook_event} error (${paymentId}):`, err.message);
+    }
+
+    try {
+        if (delivered) {
+            db.db.prepare('UPDATE yuripay_payments SET webhook_sent = 1, webhook_event = NULL, webhook_next_at = NULL WHERE id = ?').run(paymentId);
+            return { delivered: true };
+        }
+
+        const attempts = (row.webhook_attempts || 0) + 1;
+        const delay = WEBHOOK_RETRY_DELAYS_MS[attempts - 1];
+        const nextAt = delay === undefined ? null : new Date(Date.now() + delay).toISOString();
+        db.db.prepare('UPDATE yuripay_payments SET webhook_attempts = ?, webhook_next_at = ? WHERE id = ?').run(attempts, nextAt, paymentId);
+
+        if (!nextAt) {
+            try {
+                systemLogger.logWebhook('WEBHOOK_GAVE_UP', `Webhook ${row.webhook_event} untuk ${payment.orderId} tidak terkirim setelah ${attempts} putaran; tidak dicoba lagi`, 'ERROR', {
+                    paymentId,
+                    orderId: payment.orderId,
+                    event: row.webhook_event,
+                    attempts
+                });
+            } catch (e) {}
+        }
+        return { delivered: false, attempts, nextAt };
+    } catch (e) {
+        console.error('[PaymentStore] Webhook state error:', e.message);
+        return { delivered };
     }
 }
 
-function markWebhookSent(paymentId) {
+/**
+ * Start a delivery round for every queued webhook whose retry time has come.
+ * Returns the delivery promises; the poller does not wait for them.
+ */
+function retryDueWebhooks() {
+    let rows = [];
     try {
-        db.db.prepare('UPDATE yuripay_payments SET webhook_sent = 1 WHERE id = ?').run(paymentId);
+        rows = db.db.prepare(
+            'SELECT id FROM yuripay_payments WHERE webhook_sent = 0 AND webhook_event IS NOT NULL AND webhook_next_at IS NOT NULL AND webhook_next_at <= ? ORDER BY webhook_next_at ASC LIMIT 20'
+        ).all(new Date().toISOString());
     } catch (e) {
-        console.error('[PaymentStore] markWebhookSent error:', e.message);
+        console.error('[PaymentStore] retryDueWebhooks error:', e.message);
     }
+    return rows.map(({ id }) => deliverWebhook(id).catch(() => ({ delivered: false })));
+}
+
+/**
+ * Resolves once no webhook delivery is running (used by tests and shutdown).
+ */
+function whenWebhooksIdle() {
+    return Promise.allSettled(Array.from(webhookDeliveriesInFlight.values()));
 }
 
 /**
@@ -658,8 +898,12 @@ function getStats() {
                 SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) as pending_count,
                 SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) as expired_count
             FROM yuripay_payments
-            WHERE date(created_at) = date('now')
-        `).get();
+            WHERE created_at >= ? AND created_at < ?
+        `).get(
+            // Same UTC day as date('now'), written as a range so the created_at index applies
+            new Date().toISOString().slice(0, 10),
+            new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10)
+        );
 
         const allTimeRow = db.db.prepare(`
             SELECT 
@@ -762,5 +1006,11 @@ module.exports = {
     checkPaymentStatus,
     getRecentPayments,
     getStats,
-    sanitizePublic
+    sanitizePublic,
+    getMinNominal,
+    getReservedTotals,
+    deliverWebhook,
+    retryDueWebhooks,
+    whenWebhooksIdle,
+    WEBHOOK_RETRY_DELAYS_MS
 };

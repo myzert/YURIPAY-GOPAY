@@ -23,6 +23,7 @@ function initWebhookTable() {
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
         `);
+        db.db.exec('CREATE INDEX IF NOT EXISTS idx_webhook_logs_created_at ON webhook_logs(created_at);');
     } catch (err) {
         console.error('[WebhookEngine] Init table error:', err.message);
     }

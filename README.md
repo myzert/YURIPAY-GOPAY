@@ -275,6 +275,8 @@ YuriPay memisahkan lalu lintas jaringan menjadi dua zona keamanan terisolasi:
 | `GOPAY_MERCHANT_ID` | String | Tidak | `G123456789` | Override ID Merchant GoBiz. Jika kosong, diambil otomatis dari sesi login GoBiz (`npm run login`). Tidak ada lagi nilai default bawaan. |
 | `GOPAY_AMOUNT_UNIT` | String | Tidak | `cents` | Satuan nominal yang dikembalikan API mutasi GoBiz: `cents` (Rp 1.099 → `109900`) atau `rupiah` (Rp 1.099 → `1099`). Hanya satu satuan yang dicocokkan. |
 | `PAYMENT_POLL_INTERVAL_MS` | Integer | Tidak | `5000` | Interval verifikator latar belakang yang mengecek semua tagihan `PENDING`. |
+| `PAYMENT_STATUS_CACHE_MS` | Integer | Tidak | `2000` | Polling status publik (halaman checkout) boleh memakai daftar mutasi GoBiz yang diambil paling lama sekian milidetik lalu, sehingga jumlah panggilan ke GoBiz tidak bertambah mengikuti jumlah pelanggan. `0` = selalu ambil baru. |
+| `AMOUNT_REUSE_COOLDOWN_MINUTES` | Number | Tidak | `10` | Nominal tagihan yang `EXPIRED` tidak dipakai lagi selama sekian menit. QR lama masih bisa dibayar, dan pembayaran telat itu tidak bisa dibedakan dari tagihan baru bernominal sama. `0` = nonaktif. |
 | `ALLOW_PRIVATE_WEBHOOKS` | Boolean | Tidak | `false` | Set `true` **hanya** untuk development agar `webhook_url` boleh mengarah ke `localhost`/IP privat. |
 | `QRIS_STATIC` | String | Ya | `000201010211...63042A62` | String QRIS Statis resmi dari aplikasi GoBiz. |
 | `MIN_NOMINAL` | Integer | Ya | `50` | Batas pembayaran minimum (Rupiah). |
@@ -332,6 +334,8 @@ Saat pembayaran sukses terverifikasi, YuriPay mengirimkan HTTP POST dengan paylo
 Pengecekan dilakukan oleh verifikator latar belakang, sehingga webhook tetap terkirim walaupun pelanggan menutup halaman checkout.
 
 Setiap request membawa header **`X-YuriPay-Signature`** = `HMAC-SHA512(raw_body, API_SECRET_KEY)` dalam hex. Tanda tangan ini mencakup **seluruh body** (termasuk `transaction_status`). Field `signature_key` tetap disertakan untuk kompatibilitas Midtrans, tetapi **tidak** mencakup `transaction_status` dan rawan ambiguitas penggabungan string — jangan jadikan satu-satunya verifikasi.
+
+**Pengiriman ulang.** Notifikasi dikirim *at-least-once*. Jika server Anda tidak menjawab `2xx`, notifikasi tetap tersimpan di database YuriPay dan dicoba lagi setelah 1 menit, 5 menit, 15 menit, 1 jam, 3 jam, 6 jam, lalu 12 jam, termasuk setelah YuriPay di-restart. Karena itu notifikasi yang sama bisa tiba lebih dari sekali: perlakukan notifikasi berulang untuk `order_id` dan `transaction_status` yang sama sebagai *no-op*.
 
 ```json
 {

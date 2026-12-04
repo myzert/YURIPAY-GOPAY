@@ -34,7 +34,10 @@ loadLogs();
 
 function extractReqMeta(req) {
     if (!req) return { ip: 'system', userAgent: 'internal' };
-    const ip = req.headers?.['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+    // X-Forwarded-For is set by the client unless a trusted proxy overwrites it,
+    // so it is only honoured (via req.ip) when TRUST_PROXY is enabled.
+    const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
+    const ip = (trustProxy && req.ip) || req.socket?.remoteAddress || 'unknown';
     const userAgent = req.headers?.['user-agent'] || 'unknown';
     return {
         ip: String(ip).replace('::ffff:', ''),
