@@ -159,13 +159,7 @@ function extractToken(req) {
 function isSecretKeyValid(token) {
     if (!isAllowedKey(token)) return false;
     const { secretKey } = getApiKeys();
-    const envKey = process.env.API_KEY;
-    const envSecret = process.env.API_SECRET_KEY;
-    return (
-        timingSafeKeyEqual(token, secretKey) ||
-        timingSafeKeyEqual(token, envKey) ||
-        timingSafeKeyEqual(token, envSecret)
-    );
+    return timingSafeKeyEqual(token, secretKey);
 }
 
 /**
@@ -174,8 +168,7 @@ function isSecretKeyValid(token) {
 function isPublicKeyValid(token) {
     if (!isAllowedKey(token)) return false;
     const { publicKey } = getApiKeys();
-    const envPublic = process.env.API_PUBLIC_KEY;
-    return timingSafeKeyEqual(token, publicKey) || timingSafeKeyEqual(token, envPublic);
+    return timingSafeKeyEqual(token, publicKey);
 }
 
 /**

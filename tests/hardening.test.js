@@ -1,7 +1,9 @@
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const http = require('node:http');
+const path = require('node:path');
 
 const VALID_ENV = {
     DASHBOARD_PORT: '0',
@@ -275,6 +277,159 @@ describe('YURIPAY Payment Integrity Hardening', () => {
             assert.notEqual(payload.merchant_id, 'G538138242');
         } finally {
             process.env.GOPAY_MERCHANT_ID = prev;
+        }
+    });
+
+    it('F-05: gopayClient.checkPayment rejects empty, missing, null, and unknown transaction statuses', async () => {
+        const baseTime = new Date();
+        for (const badTx of [
+            { id: `tx-empty-${uid()}`, gross_amount: 1500000, transaction_status: '', transaction_time: baseTime.toISOString() },
+            { id: `tx-null-${uid()}`, gross_amount: 1500000, transaction_status: null, status: null, transaction_time: baseTime.toISOString() },
+            { id: `tx-missing-${uid()}`, gross_amount: 1500000, transaction_time: baseTime.toISOString() },
+            { id: `tx-foo-${uid()}`, gross_amount: 1500000, transaction_status: 'FOO', transaction_time: baseTime.toISOString() },
+            { id: `tx-deny-${uid()}`, gross_amount: 1500000, transaction_status: 'DENY', transaction_time: baseTime.toISOString() },
+        ]) {
+            const restore = mockGoPayMutations([badTx]);
+            try {
+                const res = await gopayClient.checkPayment(15000, new Date(baseTime.getTime() - 5000));
+                assert.equal(res.paid, false, `status ${String(badTx.transaction_status)} must not settle as PAID`);
+            } finally {
+                restore();
+            }
+        }
+
+        for (const goodStatus of ['SETTLEMENT', 'CAPTURE']) {
+            const restore = mockGoPayMutations([{
+                id: `tx-ok-${uid()}`,
+                gross_amount: 1500000,
+                transaction_status: goodStatus,
+                transaction_time: baseTime.toISOString(),
+            }]);
+            try {
+                const res = await gopayClient.checkPayment(15000, new Date(baseTime.getTime() - 5000));
+                assert.equal(res.paid, true, `status ${goodStatus} must settle as PAID`);
+            } finally {
+                restore();
+            }
+        }
+    });
+
+    it('R-F10: legacy NULL auth_scope orders are locked to first claimant across PENDING, PAID, and EXPIRED', async () => {
+        const insertLegacy = (status, webhookUrl = null) => {
+            const id = crypto.randomUUID();
+            const orderId = `LEG-${status}-${uid()}`;
+            const now = new Date();
+            const expiresAt = status === 'EXPIRED'
+                ? new Date(now.getTime() - 60000)
+                : new Date(now.getTime() + 600000);
+            db.db.prepare(`
+                INSERT INTO yuripay_payments
+                (id, order_id, trx_id, base_amount, unique_code, total_amount, custom_name, redirect_url, webhook_url, success_theme, auth_scope, qris_code, qr_image, status, webhook_sent, created_at, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            `).run(
+                id, orderId, `TRX-${uid()}`, 10000, 11, 10011,
+                'Legacy Order', null, webhookUrl, 'anime', null, '000201', 'data:image/png;base64,AA==',
+                status, now.toISOString(), expiresAt.toISOString()
+            );
+            return { id, orderId };
+        };
+
+        for (const status of ['PENDING', 'PAID', 'EXPIRED']) {
+            const { orderId } = insertLegacy(status);
+            const p1 = await paymentStore.createPayment({
+                nominal: 10000,
+                orderId,
+                authScope: 'public_key:pub111111111',
+            });
+            assert.equal(p1.orderId, orderId);
+
+            await assert.rejects(
+                paymentStore.createPayment({
+                    nominal: 10000,
+                    orderId,
+                    authScope: 'public_key:pub222222222',
+                }),
+                (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT',
+                `second public key must get 409 on legacy ${status} order`
+            );
+        }
+
+        const withWebhook = insertLegacy('PENDING', 'https://merchant.example.test/hook');
+        await assert.rejects(
+            paymentStore.createPayment({
+                nominal: 10000,
+                orderId: withWebhook.orderId,
+                authScope: 'public_key:pub111111111',
+            }),
+            (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT',
+            'public key must not claim legacy order that has webhook_url'
+        );
+        const merchantClaim = await paymentStore.createPayment({
+            nominal: 10000,
+            orderId: withWebhook.orderId,
+            authScope: 'secret_key:merchant111',
+        });
+        assert.equal(merchantClaim.id, withWebhook.id);
+    });
+
+    it('R-F04: rotating API keys revokes old env secret, API_KEY, and env public keys', async () => {
+        const prevKeys = apiKeyManager.getApiKeys();
+        try {
+            const rotated = apiKeyManager.regenerateApiKeys();
+            assert.notEqual(rotated.secretKey, VALID_ENV.API_SECRET_KEY);
+            assert.notEqual(rotated.publicKey, VALID_ENV.API_PUBLIC_KEY);
+
+            assert.equal(apiKeyManager.isSecretKeyValid(VALID_ENV.API_SECRET_KEY), false);
+            assert.equal(apiKeyManager.isSecretKeyValid(VALID_ENV.API_KEY), false);
+            assert.equal(apiKeyManager.isPublicKeyValid(VALID_ENV.API_PUBLIC_KEY), false);
+            assert.equal(apiKeyManager.isSecretKeyValid(rotated.secretKey), true);
+            assert.equal(apiKeyManager.isPublicKeyValid(rotated.publicKey), true);
+
+            const oldEnvSecRes = await requestJson(dashboardUrl, 'POST', '/api/create-payment', {
+                headers: { 'x-api-key': VALID_ENV.API_SECRET_KEY },
+                body: { nominal: 15000 },
+            });
+            assert.equal(oldEnvSecRes.status, 403);
+
+            const oldEnvPubRes = await requestJson(paymentUrl, 'POST', '/api/create-payment', {
+                headers: { 'x-api-key': VALID_ENV.API_PUBLIC_KEY },
+                body: { nominal: 15000 },
+            });
+            assert.equal(oldEnvPubRes.status, 403);
+
+            const newSecRes = await requestJson(dashboardUrl, 'POST', '/api/create-payment', {
+                headers: { 'x-api-key': rotated.secretKey },
+                body: { nominal: 15000 },
+            });
+            assert.equal(newSecRes.status, 200);
+
+            const newPubRes = await requestJson(paymentUrl, 'POST', '/api/create-payment', {
+                headers: { 'x-api-key': rotated.publicKey },
+                body: { nominal: 15000 },
+            });
+            assert.equal(newPubRes.status, 200);
+
+            const payload = webhookEngine.buildMidtransPayload({
+                id: 'pay-rot-1',
+                orderId: 'ORD-ROT-1',
+                totalAmount: 10000,
+                createdAt: new Date(),
+            });
+            const expectedSig = crypto
+                .createHash('sha512')
+                .update(`ORD-ROT-120010000.00${rotated.secretKey}`)
+                .digest('hex');
+            assert.equal(payload.signature_key, expectedSig);
+        } finally {
+            db.setSetting('api_public_key', prevKeys.publicKey);
+            db.setSetting('api_secret_key', prevKeys.secretKey);
+            const settingsPath = path.join(__dirname, '../database/settings.json');
+            if (fs.existsSync(settingsPath)) {
+                const json = JSON.parse(fs.readFileSync(settingsPath, 'utf8') || '{}');
+                json.api_public_key = prevKeys.publicKey;
+                json.api_secret_key = prevKeys.secretKey;
+                fs.writeFileSync(settingsPath, JSON.stringify(json, null, 2), 'utf8');
+            }
         }
     });
 });

@@ -61,6 +61,9 @@ function initPaymentTable() {
         if (!columns.includes('auth_scope')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN auth_scope TEXT;");
         }
+        try {
+            db.db.exec("UPDATE yuripay_payments SET auth_scope = 'legacy:merchant' WHERE auth_scope IS NULL AND webhook_url IS NOT NULL AND webhook_url != '';");
+        } catch (backfillErr) {}
         if (!columns.includes('gopay_tx_id')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN gopay_tx_id TEXT;");
         }
@@ -149,7 +152,9 @@ function mapRowToPayment(row) {
  * Validate idempotent reuse vs conflict for an existing orderId
  */
 function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl }) {
-    const scopeMismatch = existing.authScope && authScope && existing.authScope !== authScope;
+    const existingOwner = ownerClass(existing.authScope);
+    const incomingOwner = ownerClass(authScope);
+    const scopeMismatch = existingOwner && incomingOwner && existingOwner !== incomingOwner;
     const amountMismatch = existing.baseAmount !== baseAmount;
     const webhookMismatch = webhookUrl && existing.webhookUrl && existing.webhookUrl !== webhookUrl;
 
@@ -209,6 +214,24 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
             let existing = findByOrderId(orderId);
             if (existing) {
                 checkOrderOwnership(existing, authScope);
+                if (!existing.authScope && authScope) {
+                    if (existing.webhookUrl && ownerClass(authScope) !== 'merchant') {
+                        const err = new Error('order_id sudah digunakan oleh pemilik/otorisasi lain');
+                        err.statusCode = 409;
+                        err.code = 'ORDER_ID_CONFLICT';
+                        throw err;
+                    }
+                    const claimInfo = db.db.prepare('UPDATE yuripay_payments SET auth_scope = ? WHERE id = ? AND auth_scope IS NULL').run(authScope, existing.id);
+                    if (claimInfo && claimInfo.changes === 0) {
+                        existing = getPayment(existing.id) || findByOrderId(orderId) || existing;
+                        checkOrderOwnership(existing, authScope);
+                    } else {
+                        existing.authScope = authScope;
+                        if (activePayments.has(existing.id)) {
+                            activePayments.get(existing.id).authScope = authScope;
+                        }
+                    }
+                }
                 if (existing.status === 'PENDING' && new Date() >= existing.expiresAt) {
                     // Settle the stale invoice first (final mutation check, then EXPIRED or PAID)
                     await checkPaymentStatus(existing.id);

@@ -174,6 +174,12 @@ try {
                             expired_all
                         };
                     }
+                    if (lower.includes('from yuripay_payments where gopay_tx_id = ?')) {
+                        for (const p of tables.yuripay_payments.values()) {
+                            if (p.gopay_tx_id === params[0] && p.id !== params[1]) return { id: p.id };
+                        }
+                        return undefined;
+                    }
                     if (lower.includes('from yuripay_payments where id = ?')) {
                         return tables.yuripay_payments.get(params[0]);
                     }
@@ -207,12 +213,14 @@ try {
                             redirect_url: params[7],
                             webhook_url: params[8],
                             success_theme: params[9] || 'anime',
-                            qris_code: params[10],
-                            qr_image: params[11],
-                            status: params[12] || 'PENDING',
+                            auth_scope: params[10] || null,
+                            qris_code: params[11],
+                            qr_image: params[12],
+                            status: params[13] || 'PENDING',
                             webhook_sent: 0,
-                            created_at: params[13] || new Date().toISOString(),
-                            expires_at: params[14],
+                            gopay_tx_id: null,
+                            created_at: params[14] || new Date().toISOString(),
+                            expires_at: params[15],
                             paid_at: null,
                             transaction_data: null
                         };
@@ -239,7 +247,27 @@ try {
                         return { changes: 1, lastInsertRowid: logId };
                     }
                     if (lower.includes('update yuripay_payments')) {
-                        if (lower.includes('set status = ?') && lower.includes('where id = ?')) {
+                        if (lower.includes("set status = 'paid'") && lower.includes('gopay_tx_id = ?')) {
+                            const [tx_data, paid_at, gopay_tx_id, id] = params;
+                            const existing = tables.yuripay_payments.get(id);
+                            if (existing && (!lower.includes("status = 'pending'") || existing.status === 'PENDING')) {
+                                if (gopay_tx_id) {
+                                    for (const other of tables.yuripay_payments.values()) {
+                                        if (other.id !== id && other.gopay_tx_id === gopay_tx_id) {
+                                            throw new Error('UNIQUE constraint failed: yuripay_payments.gopay_tx_id');
+                                        }
+                                    }
+                                }
+                                existing.status = 'PAID';
+                                existing.transaction_data = tx_data;
+                                existing.paid_at = paid_at;
+                                existing.gopay_tx_id = gopay_tx_id;
+                                tables.yuripay_payments.set(id, existing);
+                                saveJson();
+                                return { changes: 1 };
+                            }
+                            return { changes: 0 };
+                        } else if (lower.includes('set status = ?') && lower.includes('where id = ?')) {
                             const [status, paid_at, tx_data, id] = params;
                             const existing = tables.yuripay_payments.get(id);
                             if (existing) {
@@ -257,6 +285,16 @@ try {
                                 tables.yuripay_payments.set(id, existing);
                                 saveJson();
                             }
+                        } else if (lower.includes('set auth_scope = ?') && lower.includes('where id = ?')) {
+                            const [authScope, id] = params;
+                            const existing = tables.yuripay_payments.get(id);
+                            if (existing && (!lower.includes('auth_scope is null') || !existing.auth_scope)) {
+                                existing.auth_scope = authScope;
+                                tables.yuripay_payments.set(id, existing);
+                                saveJson();
+                                return { changes: 1 };
+                            }
+                            return { changes: 0 };
                         }
                         return { changes: 1 };
                     }

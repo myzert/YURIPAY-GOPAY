@@ -15,7 +15,7 @@ const claimedTransactions = new Map();
 
 // Tolerated clock skew between this server and GoPay when matching transactions
 // that happened right before the invoice was created.
-const MATCH_CLOCK_SKEW_MS = 2 * 60 * 1000;
+const MATCH_CLOCK_SKEW_MS = 30 * 1000;
 
 /**
  * Unit used by the GoBiz merchant-analytics API for transaction amounts.
@@ -161,8 +161,8 @@ class GoPayClient {
             const rawTransactions = response.data?.transactions || response.data?.data?.transactions || response.data?.data || [];
 
             for (const tx of rawTransactions) {
-                const txStatus = String(tx.transaction_status || tx.status || '').toUpperCase();
-                if (txStatus && txStatus !== 'SETTLEMENT' && txStatus !== 'CAPTURE') {
+                const txStatus = String(tx.transaction_status || tx.status || '').trim().toUpperCase();
+                if (txStatus !== 'SETTLEMENT' && txStatus !== 'CAPTURE') {
                     continue;
                 }
 
