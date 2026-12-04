@@ -272,7 +272,10 @@ YuriPay memisahkan lalu lintas jaringan menjadi dua zona keamanan terisolasi:
 | `ADMIN_EMAIL` | String | Ya | `admin@example.com` | Email login panel kontrol kasir. |
 | `ADMIN_PASSWORD` | String | Ya | `your_secure_password` | Kata sandi login panel kontrol kasir. |
 | `SESSION_SECRET` | String | Ya | `random_secret_hash` | Kunci enkripsi cookie sesi Express. |
-| `GOPAY_MERCHANT_ID` | String | Ya | `G123456789` | ID Merchant GoBiz Anda. |
+| `GOPAY_MERCHANT_ID` | String | Tidak | `G123456789` | Override ID Merchant GoBiz. Jika kosong, diambil otomatis dari sesi login GoBiz (`npm run login`). Tidak ada lagi nilai default bawaan. |
+| `GOPAY_AMOUNT_UNIT` | String | Tidak | `cents` | Satuan nominal yang dikembalikan API mutasi GoBiz: `cents` (Rp 1.099 → `109900`) atau `rupiah` (Rp 1.099 → `1099`). Hanya satu satuan yang dicocokkan. |
+| `PAYMENT_POLL_INTERVAL_MS` | Integer | Tidak | `5000` | Interval verifikator latar belakang yang mengecek semua tagihan `PENDING`. |
+| `ALLOW_PRIVATE_WEBHOOKS` | Boolean | Tidak | `false` | Set `true` **hanya** untuk development agar `webhook_url` boleh mengarah ke `localhost`/IP privat. |
 | `QRIS_STATIC` | String | Ya | `000201010211...63042A62` | String QRIS Statis resmi dari aplikasi GoBiz. |
 | `MIN_NOMINAL` | Integer | Ya | `50` | Batas pembayaran minimum (Rupiah). |
 | `TRANSACTION_TIMEOUT_MINUTES` | Integer | Ya | `10` | Batas waktu berlakunya QRIS (menit). |
@@ -282,7 +285,11 @@ YuriPay memisahkan lalu lintas jaringan menjadi dua zona keamanan terisolasi:
 ### 1. Membuat Tagihan Pembayaran (Create Payment)
 
 - **URL**: `POST /api/create-payment` (Port 3001 atau Port 3000)
-- **Headers**: `Content-Type: application/json`
+- **Headers**: `Content-Type: application/json`, `x-api-key: <Secret Key / Public Key>`
+
+> [!IMPORTANT]
+> **Public Key** (`pk_live_...`) boleh dipakai di frontend, tetapi **tidak bisa** mengatur `webhook_url` maupun `use_unique_code: false` (HTTP 403). Buat tagihan yang membutuhkan webhook dari backend Anda menggunakan **Secret Key**.
+> `order_id` terikat permanen ke pemilik pertamanya: `order_id` yang dibuat dengan Secret Key tidak bisa dibuat ulang dengan Public Key, termasuk setelah kedaluwarsa.
 
 #### Payload Request:
 ```json
@@ -321,7 +328,10 @@ YuriPay memisahkan lalu lintas jaringan menjadi dua zona keamanan terisolasi:
 
 ### 2. Notifikasi Webhook HTTP POST (Midtrans Identical)
 
-Saat pembayaran sukses terverifikasi, YuriPay mengirimkan HTTP POST dengan payload berikut:
+Saat pembayaran sukses terverifikasi, YuriPay mengirimkan HTTP POST dengan payload berikut.
+Pengecekan dilakukan oleh verifikator latar belakang, sehingga webhook tetap terkirim walaupun pelanggan menutup halaman checkout.
+
+Setiap request membawa header **`X-YuriPay-Signature`** = `HMAC-SHA512(raw_body, API_SECRET_KEY)` dalam hex. Tanda tangan ini mencakup **seluruh body** (termasuk `transaction_status`). Field `signature_key` tetap disertakan untuk kompatibilitas Midtrans, tetapi **tidak** mencakup `transaction_status` dan rawan ambiguitas penggabungan string — jangan jadikan satu-satunya verifikasi.
 
 ```json
 {
@@ -333,58 +343,71 @@ Saat pembayaran sukses terverifikasi, YuriPay mengirimkan HTTP POST dengan paylo
   "signature_key": "d7a8f9c1b2e3456789abcdef...",
   "payment_type": "qris",
   "order_id": "INV-20261026-001",
-  "merchant_id": "G538138242",
+  "merchant_id": "G123456789",
   "gross_amount": "10087.00",
   "currency": "IDR",
   "fraud_status": "accept"
 }
 ```
 
-#### Verifikasi Signature Key di PHP (Laravel / Native):
+#### Verifikasi Webhook di PHP (Laravel / Native):
 ```php
 <?php
 $rawPayload = file_get_contents('php://input');
+$serverKey = getenv('API_SECRET_KEY'); // Secret Key dari dashboard YuriPay (jangan hardcoded)
+
+// 1. Verifikasi HMAC atas raw body (mencakup seluruh field, termasuk transaction_status)
+$expected = hash_hmac('sha512', $rawPayload, $serverKey);
+$received = $_SERVER['HTTP_X_YURIPAY_SIGNATURE'] ?? '';
+if (!hash_equals($expected, $received)) {
+    http_response_code(403);
+    exit('Invalid signature');
+}
+
 $notification = json_decode($rawPayload, true);
 
-$orderId = $notification['order_id'];
-$statusCode = $notification['status_code'];
-$grossAmount = $notification['gross_amount'];
-$serverKey = getenv('API_SECRET_KEY') ?: getenv('API_KEY'); // Sesuai API_SECRET_KEY / API_KEY di .env (jangan hardcoded)
-
-$computedSignature = hash('sha512', $orderId . $statusCode . $grossAmount . $serverKey);
-
-if ($notification['signature_key'] === $computedSignature) {
-    if ($notification['transaction_status'] === 'settlement') {
-        // Pembayaran Berhasil! Berikan produk/layanan ke pengguna.
-    }
-    http_response_code(200);
-    echo json_encode(['status' => 'OK']);
-} else {
-    http_response_code(403);
-    echo "Invalid Signature Key";
+// 2. Cocokkan dengan order di database Anda sendiri
+$order = findOrder($notification['order_id']); // implementasi Anda
+if (!$order || (int) round((float) $notification['gross_amount']) !== (int) $order->total_amount) {
+    http_response_code(400);
+    exit('Order / amount mismatch');
 }
+
+if ($notification['transaction_status'] === 'settlement' && $notification['status_code'] === '200') {
+    // Pembayaran Berhasil! Berikan produk/layanan ke pengguna (idempoten).
+}
+http_response_code(200);
+echo json_encode(['status' => 'OK']);
 ```
 
-#### Verifikasi Signature Key di Node.js (Express):
+#### Verifikasi Webhook di Node.js (Express):
 ```javascript
 const crypto = require('crypto');
 
-app.post('/api/midtrans-webhook', (req, res) => {
-    const { order_id, status_code, gross_amount, signature_key, transaction_status } = req.body;
-    const serverKey = process.env.API_SECRET_KEY || process.env.API_KEY;
+// Gunakan raw body: tanda tangan dihitung atas byte yang persis dikirim
+app.post('/api/midtrans-webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+    const serverKey = process.env.API_SECRET_KEY;
     if (!serverKey) return res.status(500).json({ status: 'ERROR', message: 'API_SECRET_KEY not configured' });
 
-    const rawString = `${order_id}${status_code}${gross_amount}${serverKey}`;
-    const computedSignature = crypto.createHash('sha512').update(rawString).digest('hex');
-
-    if (signature_key === computedSignature) {
-        if (transaction_status === 'settlement') {
-            console.log(`[PAID] Tagihan ${order_id} lunas terverifikasi!`);
-        }
-        return res.status(200).json({ status: 'OK' });
+    const expected = crypto.createHmac('sha512', serverKey).update(req.body).digest('hex');
+    const received = String(req.get('X-YuriPay-Signature') || '');
+    if (received.length !== expected.length ||
+        !crypto.timingSafeEqual(Buffer.from(received), Buffer.from(expected))) {
+        return res.status(403).json({ error: 'Signature Mismatch' });
     }
 
-    return res.status(403).json({ error: 'Signature Mismatch' });
+    const { order_id, status_code, gross_amount, transaction_status } = JSON.parse(req.body.toString('utf8'));
+
+    // Selalu cocokkan dengan data order milik Anda sendiri
+    const order = await findOrder(order_id); // implementasi Anda
+    if (!order || Math.round(Number(gross_amount)) !== order.totalAmount) {
+        return res.status(400).json({ error: 'Order / amount mismatch' });
+    }
+
+    if (transaction_status === 'settlement' && status_code === '200') {
+        console.log(`[PAID] Tagihan ${order_id} lunas terverifikasi!`);
+    }
+    return res.status(200).json({ status: 'OK' });
 });
 ```
 

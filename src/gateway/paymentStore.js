@@ -61,6 +61,16 @@ function initPaymentTable() {
         if (!columns.includes('auth_scope')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN auth_scope TEXT;");
         }
+        if (!columns.includes('gopay_tx_id')) {
+            db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN gopay_tx_id TEXT;");
+        }
+
+        // A single GoPay mutation can settle at most one invoice (survives restarts)
+        try {
+            db.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_gopay_tx_id ON yuripay_payments(gopay_tx_id) WHERE gopay_tx_id IS NOT NULL;");
+        } catch (idxErr) {
+            console.warn('[PaymentStore] gopay_tx_id index notice:', idxErr.message);
+        }
 
         // Enforce uniqueness for active (PENDING / PAID) order_id at DB level
         try {
@@ -77,26 +87,7 @@ function initPaymentTable() {
         `);
         const rows = stmt.all();
         for (const row of rows) {
-            activePayments.set(row.id, {
-                id: row.id,
-                orderId: row.order_id,
-                trxId: row.trx_id,
-                baseAmount: row.base_amount,
-                uniqueCode: row.unique_code,
-                totalAmount: row.total_amount,
-                customName: row.custom_name,
-                redirectUrl: row.redirect_url,
-                webhookUrl: row.webhook_url,
-                webhookSent: !!row.webhook_sent,
-                successTheme: row.success_theme || process.env.DEFAULT_SUCCESS_THEME || 'anime',
-                qrisCode: row.qris_code,
-                qrImage: row.qr_image,
-                status: row.status,
-                createdAt: new Date(row.created_at),
-                expiresAt: new Date(row.expires_at),
-                paidAt: row.paid_at ? new Date(row.paid_at) : null,
-                transaction: safeJsonParse(row.transaction_data)
-            });
+            activePayments.set(row.id, mapRowToPayment(row));
         }
         console.log(`[PaymentStore] Initialized. Loaded ${activePayments.size} pending payments.`);
     } catch (err) {
@@ -146,6 +137,7 @@ function mapRowToPayment(row) {
         qrImage: row.qr_image,
         status: row.status,
         authScope: row.auth_scope || null,
+        gopayTxId: row.gopay_tx_id || null,
         createdAt: new Date(row.created_at),
         expiresAt: new Date(row.expires_at),
         paidAt: row.paid_at ? new Date(row.paid_at) : null,
@@ -170,6 +162,37 @@ function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl 
 }
 
 /**
+ * Ownership class of an auth scope. Secret Key / admin session are the merchant
+ * itself (stable across key rotation); each Public Key is a separate, untrusted owner.
+ */
+function ownerClass(scope) {
+    if (!scope) return null;
+    return String(scope).startsWith('public_key') ? String(scope) : 'merchant';
+}
+
+/**
+ * An order_id stays bound to its first owner forever, even after it expires,
+ * so a Public Key holder cannot re-issue a merchant order_id.
+ */
+function checkOrderOwnership(existing, authScope) {
+    const a = ownerClass(existing.authScope);
+    const b = ownerClass(authScope);
+    if (a && b && a !== b) {
+        const err = new Error('order_id sudah digunakan oleh pemilik/otorisasi lain');
+        err.statusCode = 409;
+        err.code = 'ORDER_ID_CONFLICT';
+        throw err;
+    }
+}
+
+function getPendingTotals() {
+    const now = new Date();
+    return Array.from(activePayments.values())
+        .filter(p => p.status === 'PENDING' && now < p.expiresAt)
+        .map(p => p.totalAmount);
+}
+
+/**
  * Create dynamic payment transaction with IDEMPOTENCY check & concurrency lock
  * Prevents creating a new payment on page refresh / network retry / parallel race!
  */
@@ -183,8 +206,14 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
         // 1. IDEMPOTENCY CHECK:
         // If orderId is supplied and exists, reuse it ONLY if parameters & authScope match!
         if (orderId) {
-            const existing = findByOrderId(orderId);
+            let existing = findByOrderId(orderId);
             if (existing) {
+                checkOrderOwnership(existing, authScope);
+                if (existing.status === 'PENDING' && new Date() >= existing.expiresAt) {
+                    // Settle the stale invoice first (final mutation check, then EXPIRED or PAID)
+                    await checkPaymentStatus(existing.id);
+                    existing = getPayment(existing.id) || existing;
+                }
                 if ((existing.status === 'PENDING' && new Date() < existing.expiresAt) || existing.status === 'PAID') {
                     checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl });
                     console.log(`[PaymentStore] Idempotency Hit: Returning existing ${existing.status} payment ${existing.id} for order ${orderId}`);
@@ -195,14 +224,17 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
 
         let uniqueCode = 0;
         let totalAmount = baseAmount;
+        const pendingAmounts = getPendingTotals();
 
         if (useUniqueCode) {
-            const pendingAmounts = Array.from(activePayments.values())
-                .filter(p => p.status === 'PENDING')
-                .map(p => p.totalAmount);
             const gen = generateUniqueAmount(baseAmount, pendingAmounts);
             uniqueCode = gen.uniqueCode;
             totalAmount = gen.totalAmount;
+        } else if (pendingAmounts.includes(baseAmount)) {
+            const err = new Error('Sudah ada tagihan aktif dengan nominal yang sama persis. Gunakan kode unik atau tunggu tagihan tersebut selesai.');
+            err.statusCode = 409;
+            err.code = 'AMOUNT_IN_USE';
+            throw err;
         }
 
         // Generate dynamic QRIS
@@ -241,10 +273,8 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
             transaction: null
         };
 
-        // Save in memory
-        activePayments.set(paymentId, payment);
-
-        // Persist in SQLite
+        // Persist in SQLite first: an invoice that only lives in memory would be lost
+        // on restart while the customer may already have paid it.
         try {
             const insertStmt = db.db.prepare(`
                 INSERT INTO yuripay_payments 
@@ -271,7 +301,17 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
             );
         } catch (e) {
             console.error('[PaymentStore] Save DB error:', e.message);
+            if (/UNIQUE constraint failed/i.test(e.message)) {
+                const err = new Error('order_id sudah memiliki tagihan aktif');
+                err.statusCode = 409;
+                err.code = 'ORDER_ID_CONFLICT';
+                throw err;
+            }
+            throw new Error('Gagal menyimpan tagihan ke database');
         }
+
+        // Save in memory
+        activePayments.set(paymentId, payment);
 
         try {
             systemLogger.logPayment('PAYMENT_CREATED', `Tagihan pembayaran dibuat sebesar Rp ${totalAmount.toLocaleString('id-ID')} (${finalOrderId})`, 'INFO', {
@@ -312,7 +352,8 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
 }
 
 /**
- * Retrieve payment by ID
+ * Retrieve payment by its payment ID (UUID) only.
+ * Public routes must not accept guessable merchant order_ids.
  */
 function getPayment(paymentId) {
     if (!paymentId) return null;
@@ -323,80 +364,130 @@ function getPayment(paymentId) {
         const row = db.db.prepare('SELECT * FROM yuripay_payments WHERE id = ?').get(cleanId);
         if (row) {
             const payment = mapRowToPayment(row);
-            activePayments.set(row.id, payment);
+            if (payment.status === 'PENDING') {
+                activePayments.set(row.id, payment);
+            }
             return payment;
         }
     } catch (e) {
         console.error('[PaymentStore] Get DB error:', e.message);
     }
 
-    // Fallback: check by external order_id if passed
-    const byOrder = findByOrderId(cleanId);
-    if (byOrder) return byOrder;
-
     return null;
 }
+
+/**
+ * Is this GoPay transaction already bound to another invoice (persisted)?
+ */
+function isGoPayTxClaimedByOther(txId, paymentId) {
+    try {
+        const row = db.db.prepare('SELECT id FROM yuripay_payments WHERE gopay_tx_id = ? AND id != ? LIMIT 1').get(String(txId), paymentId);
+        return !!row;
+    } catch (e) {
+        console.error('[PaymentStore] isGoPayTxClaimedByOther error:', e.message);
+        return true; // fail closed
+    }
+}
+
+// Grace window during which an expired invoice is NOT marked EXPIRED while
+// GoPay cannot be reached, so a late-detected payment is not reported as expired.
+const EXPIRE_VERIFY_GRACE_MS = 30 * 60 * 1000;
+
+function markExpired(payment) {
+    payment.status = 'EXPIRED';
+    updatePaymentStatus(payment.id, 'EXPIRED');
+    activePayments.delete(payment.id);
+
+    try {
+        systemLogger.logPayment('PAYMENT_EXPIRED', `Tagihan pembayaran kedaluwarsa (${payment.orderId})`, 'WARNING', {
+            id: payment.id,
+            orderId: payment.orderId,
+            amount: payment.totalAmount
+        });
+    } catch (e) {}
+
+    if (payment.webhookUrl && !payment.webhookSent) {
+        payment.webhookSent = true;
+        markWebhookSent(payment.id);
+        webhookEngine.sendWebhook(payment, null, 'expire').catch(err => {
+            console.warn('[PaymentStore] Expire webhook error:', err.message);
+        });
+    }
+}
+
+function paidResponse(payment) {
+    return {
+        success: true,
+        paid: true,
+        status: 'PAID',
+        transaction: payment.transaction,
+        redirectUrl: payment.redirectUrl
+    };
+}
+
+const statusChecksInFlight = new Map();
 
 /**
  * Check payment status and verify with GoPay settlement
  * Auto-triggers Midtrans-compatible Webhook if PAID
  */
-async function checkPaymentStatus(paymentId) {
+function checkPaymentStatus(paymentId) {
+    const key = String(paymentId || '').trim();
+    if (statusChecksInFlight.has(key)) return statusChecksInFlight.get(key);
+    const p = runStatusCheck(key).finally(() => statusChecksInFlight.delete(key));
+    statusChecksInFlight.set(key, p);
+    return p;
+}
+
+async function runStatusCheck(paymentId) {
     const payment = getPayment(paymentId);
     if (!payment) {
         return { success: false, notFound: true, message: 'Tagihan tidak ditemukan' };
     }
 
     if (payment.status === 'PAID') {
-        return {
-            success: true,
-            paid: true,
-            status: 'PAID',
-            transaction: payment.transaction,
-            redirectUrl: payment.redirectUrl,
-            webhookUrl: payment.webhookUrl
-        };
+        return paidResponse(payment);
     }
 
-    if (new Date() > payment.expiresAt) {
-        payment.status = 'EXPIRED';
-        updatePaymentStatus(payment.id, 'EXPIRED');
-
-        try {
-            systemLogger.logPayment('PAYMENT_EXPIRED', `Tagihan pembayaran kedaluwarsa (${payment.orderId})`, 'WARNING', {
-                id: payment.id,
-                orderId: payment.orderId,
-                amount: payment.totalAmount
-            });
-        } catch (e) {}
-
-        // Trigger expire webhook if not yet notified
-        if (payment.webhookUrl && !payment.webhookSent) {
-            payment.webhookSent = true;
-            markWebhookSent(payment.id);
-            webhookEngine.sendWebhook(payment, null, 'expire').catch(err => {
-                console.warn('[PaymentStore] Expire webhook error:', err.message);
-            });
-        }
-
-        return {
-            success: false,
-            paid: false,
-            status: 'EXPIRED',
-            message: 'QRIS sudah kedaluwarsa'
-        };
+    if (payment.status !== 'PENDING') {
+        return { success: false, paid: false, status: payment.status, message: 'QRIS sudah kedaluwarsa' };
     }
 
-    // Call GoPay verification
-    const result = await gopayClient.checkPayment(payment.totalAmount, payment.createdAt, payment.trxId);
+    const now = new Date();
+    const isExpired = now > payment.expiresAt;
+
+    // Always run a final mutation check before declaring an invoice expired.
+    const result = await gopayClient.checkPayment(payment.totalAmount, payment.createdAt, payment.trxId, {
+        isClaimed: (txId) => isGoPayTxClaimedByOther(txId, payment.id)
+    });
 
     if (result.paid) {
-        payment.status = 'PAID';
-        payment.paidAt = new Date();
-        payment.transaction = result.transaction;
-        activePayments.set(paymentId, payment);
+        const txId = result.transaction?.transaction_id ? String(result.transaction.transaction_id) : null;
+        const paidAt = new Date();
+        try {
+            const info = db.db.prepare(`
+                UPDATE yuripay_payments
+                SET status = 'PAID', transaction_data = ?, paid_at = ?, gopay_tx_id = ?
+                WHERE id = ? AND status = 'PENDING'
+            `).run(JSON.stringify(result.transaction), paidAt.toISOString(), txId, payment.id);
+            if (info.changes === 0) {
+                // Another worker already settled it; reload persisted state
+                const fresh = db.db.prepare('SELECT * FROM yuripay_payments WHERE id = ?').get(payment.id);
+                const mapped = fresh ? mapRowToPayment(fresh) : payment;
+                Object.assign(payment, mapped);
+                return payment.status === 'PAID' ? paidResponse(payment) : { success: false, paid: false, status: payment.status };
+            }
+        } catch (e) {
+            // UNIQUE(gopay_tx_id) violation: this mutation already settled another invoice
+            console.error('[PaymentStore] Settle DB error:', e.message);
+            return { success: true, paid: false, status: 'PENDING', message: 'Menunggu pembayaran transfer' };
+        }
 
-        updatePaymentStatus(payment.id, 'PAID', result.transaction, payment.paidAt);
+        payment.status = 'PAID';
+        payment.paidAt = paidAt;
+        payment.transaction = result.transaction;
+        payment.gopayTxId = txId;
+        activePayments.delete(payment.id);
 
         try {
             systemLogger.logPayment('PAYMENT_SETTLED', `Pembayaran BERHASIL diterima sebesar Rp ${payment.totalAmount.toLocaleString('id-ID')} (${payment.orderId})`, 'SUCCESS', {
@@ -407,7 +498,6 @@ async function checkPaymentStatus(paymentId) {
             });
         } catch (e) {}
 
-        // TRIGGER MIDTRANS-COMPATIBLE WEBHOOK NOTIFICATION!
         if (payment.webhookUrl && !payment.webhookSent) {
             payment.webhookSent = true;
             markWebhookSent(payment.id);
@@ -416,13 +506,25 @@ async function checkPaymentStatus(paymentId) {
             });
         }
 
+        return paidResponse(payment);
+    }
+
+    if (isExpired) {
+        const verificationFailed = !!result.error;
+        if (verificationFailed && now - payment.expiresAt < EXPIRE_VERIFY_GRACE_MS) {
+            return {
+                success: true,
+                paid: false,
+                status: 'PENDING',
+                message: 'Memverifikasi pembayaran terakhir...'
+            };
+        }
+        markExpired(payment);
         return {
-            success: true,
-            paid: true,
-            status: 'PAID',
-            transaction: result.transaction,
-            redirectUrl: payment.redirectUrl,
-            webhookUrl: payment.webhookUrl
+            success: false,
+            paid: false,
+            status: 'EXPIRED',
+            message: 'QRIS sudah kedaluwarsa'
         };
     }
 
@@ -434,12 +536,54 @@ async function checkPaymentStatus(paymentId) {
     };
 }
 
+/**
+ * Background verifier: checks every pending invoice so payments are detected
+ * (and webhooks delivered) even when the customer closes the checkout page.
+ */
+let pollerTimer = null;
+let pollerRunning = false;
+
+async function pollPendingPayments() {
+    if (pollerRunning) return;
+    pollerRunning = true;
+    try {
+        const rows = db.db.prepare("SELECT id FROM yuripay_payments WHERE status = 'PENDING' ORDER BY created_at ASC").all();
+        for (const { id } of rows) {
+            try {
+                await checkPaymentStatus(id);
+            } catch (e) {
+                console.warn('[PaymentStore] Poller check error:', e.message);
+            }
+        }
+        // Drop settled entries from the in-memory cache
+        for (const [id, p] of activePayments.entries()) {
+            if (p.status !== 'PENDING') activePayments.delete(id);
+        }
+    } catch (e) {
+        console.error('[PaymentStore] Poller error:', e.message);
+    } finally {
+        pollerRunning = false;
+    }
+}
+
+function startPaymentPoller(intervalMs = parseInt(process.env.PAYMENT_POLL_INTERVAL_MS || '5000', 10)) {
+    if (pollerTimer) return pollerTimer;
+    pollerTimer = setInterval(pollPendingPayments, Math.max(2000, intervalMs || 5000));
+    pollerTimer.unref?.();
+    return pollerTimer;
+}
+
+function stopPaymentPoller() {
+    if (pollerTimer) clearInterval(pollerTimer);
+    pollerTimer = null;
+}
+
 function updatePaymentStatus(paymentId, status, transaction = null, paidAt = null) {
     try {
         const stmt = db.db.prepare(`
             UPDATE yuripay_payments 
             SET status = ?, transaction_data = ?, paid_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status = 'PENDING'
         `);
         stmt.run(
             status,
@@ -588,6 +732,9 @@ function sanitizePublic(payment, baseUrl = '') {
 module.exports = {
     createPayment,
     getPayment,
+    pollPendingPayments,
+    startPaymentPoller,
+    stopPaymentPoller,
     findByOrderId,
     checkPaymentStatus,
     getRecentPayments,

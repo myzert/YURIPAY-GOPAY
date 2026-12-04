@@ -1,5 +1,7 @@
 const axios = require('axios');
 const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
 const db = require('../database/db');
 const systemLogger = require('./systemLogger');
 const apiKeyManager = require('./apiKeyManager');
@@ -38,16 +40,73 @@ function formatMidtransDate(dateObj) {
 }
 
 /**
- * Build 100% Midtrans-Compatible HTTP Notification Payload
+ * Resolve the server key used to sign webhook notifications
  */
-function buildMidtransPayload(payment, transaction, statusCode = '200', transactionStatus = 'settlement') {
+function getSigningKey() {
     const { secretKey } = apiKeyManager.getApiKeys();
     const serverKey = [secretKey, process.env.API_SECRET_KEY, process.env.API_KEY]
         .find(k => k && typeof k === 'string' && k.trim().length >= 16 && k !== 'sk_live_change_me_or_generate_in_dashboard' && k !== 'yuripay_live_key_9981248712');
     if (!serverKey) {
         throw new Error('Webhook signing key (API_SECRET_KEY / API_KEY) is not configured');
     }
-    const merchantId = process.env.GOPAY_MERCHANT_ID || 'G538138242';
+    return serverKey;
+}
+
+/**
+ * HMAC-SHA512 over the exact raw JSON body that is sent.
+ * Unlike the Midtrans-compatible signature_key, this covers every field
+ * (including transaction_status) and has no field-concatenation ambiguity.
+ */
+function signRawBody(rawBody) {
+    return crypto.createHmac('sha512', getSigningKey()).update(rawBody).digest('hex');
+}
+
+// ----------------------------------------------------
+// SSRF GUARD: block webhook delivery to loopback / private / link-local hosts
+// ----------------------------------------------------
+function isPrivateAddress(address) {
+    const ip = String(address || '').toLowerCase().replace(/^::ffff:/, '');
+    if (net.isIPv4(ip)) {
+        const [a, b] = ip.split('.').map(Number);
+        return (
+            a === 0 || a === 10 || a === 127 ||
+            (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168) ||
+            (a === 198 && (b === 18 || b === 19)) ||
+            a >= 224
+        );
+    }
+    if (net.isIPv6(ip)) {
+        return (
+            ip === '::' || ip === '::1' ||
+            ip.startsWith('fc') || ip.startsWith('fd') ||
+            ip.startsWith('fe8') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb') ||
+            ip.startsWith('ff')
+        );
+    }
+    return true;
+}
+
+async function assertPublicWebhookTarget(targetUrl) {
+    if (process.env.ALLOW_PRIVATE_WEBHOOKS === 'true') return;
+    const { hostname } = new URL(targetUrl);
+    const host = hostname.replace(/^\[|\]$/g, '');
+    const addresses = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
+    if (!addresses.length || addresses.some(a => isPrivateAddress(a.address))) {
+        const err = new Error(`Webhook target ${hostname} resolves to a private/internal address`);
+        err.code = 'WEBHOOK_TARGET_BLOCKED';
+        throw err;
+    }
+}
+
+/**
+ * Build 100% Midtrans-Compatible HTTP Notification Payload
+ */
+function buildMidtransPayload(payment, transaction, statusCode = '200', transactionStatus = 'settlement') {
+    const serverKey = getSigningKey();
+    const merchantId = process.env.GOPAY_MERCHANT_ID || 'YURIPAY';
     const orderId = payment.orderId || payment.customName || payment.id;
     const grossAmount = Number(payment.totalAmount || payment.total_amount || 0).toFixed(2);
 
@@ -81,15 +140,21 @@ function buildMidtransPayload(payment, transaction, statusCode = '200', transact
 /**
  * Send Webhook Notification to Merchant's Webhook URL
  */
-async function sendWebhook(payment, transaction, event = 'settlement') {
+async function sendWebhook(payment, transaction, event = 'settlement', options = {}) {
     const targetUrl = payment.webhookUrl || payment.webhook_url;
     if (!targetUrl) {
         return { skipped: true, message: 'No webhook_url provided for this transaction' };
     }
 
+    if (!options.allowPrivateTarget) {
+        await assertPublicWebhookTarget(targetUrl);
+    }
+
     const statusCode = event === 'settlement' ? '200' : (event === 'expire' ? '202' : '201');
     const transactionStatus = event === 'settlement' ? 'settlement' : (event === 'expire' ? 'expire' : 'pending');
     const payload = buildMidtransPayload(payment, transaction, statusCode, transactionStatus);
+    const rawBody = JSON.stringify(payload);
+    const bodySignature = signRawBody(rawBody);
     const orderId = payment.orderId || payment.customName || payment.id;
 
     console.log(`[WebhookEngine] Dispatching Midtrans notification for ${payment.id} to ${targetUrl}...`);
@@ -103,13 +168,16 @@ async function sendWebhook(payment, transaction, event = 'settlement') {
     while (attempts < maxAttempts && !success) {
         attempts++;
         try {
-            const res = await axios.post(targetUrl, payload, {
+            const res = await axios.post(targetUrl, rawBody, {
                 headers: {
                     'Content-Type': 'application/json',
                     'User-Agent': 'YuriPay-Webhook-Engine/1.0 (Midtrans Compatible)',
-                    'X-YuriPay-Signature': payload.signature_key
+                    // HMAC-SHA512(rawBody, serverKey): verify this header against the raw request body
+                    'X-YuriPay-Signature': bodySignature
                 },
-                timeout: 7000
+                timeout: 7000,
+                maxRedirects: 0,
+                transformRequest: [data => data]
             });
             responseCode = res.status;
             responseData = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
@@ -190,6 +258,9 @@ function getWebhookLogs(limit = 15) {
 
 module.exports = {
     buildMidtransPayload,
+    signRawBody,
+    isPrivateAddress,
+    assertPublicWebhookTarget,
     sendWebhook,
     sendNotification: sendWebhook,
     getWebhookLogs

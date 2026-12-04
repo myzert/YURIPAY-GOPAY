@@ -13,10 +13,41 @@ try {
 const GOJEK_TRANSACTIONS_URL = 'https://api.gojekapi.com/merchant-analytics/v2/merchants/transactions';
 const claimedTransactions = new Map();
 
+// Tolerated clock skew between this server and GoPay when matching transactions
+// that happened right before the invoice was created.
+const MATCH_CLOCK_SKEW_MS = 2 * 60 * 1000;
+
+/**
+ * Unit used by the GoBiz merchant-analytics API for transaction amounts.
+ *  - 'cents'  : 1.099 rupiah is reported as 109900 (default)
+ *  - 'rupiah' : 1.099 rupiah is reported as 1099
+ * Exactly one unit is accepted, so an invoice can never be settled by a
+ * payment 100x smaller, nor steal a payment 100x larger meant for another invoice.
+ */
+function getAmountUnit() {
+    return String(process.env.GOPAY_AMOUNT_UNIT || 'cents').toLowerCase() === 'rupiah' ? 'rupiah' : 'cents';
+}
+
+function amountMatches(rawAmount, targetRupiah) {
+    if (!Number.isFinite(rawAmount) || rawAmount <= 0) return false;
+    return getAmountUnit() === 'rupiah'
+        ? rawAmount === targetRupiah
+        : rawAmount === targetRupiah * 100;
+}
+
 class GoPayClient {
     constructor() {
-        this.merchantId = process.env.GOPAY_MERCHANT_ID || 'G538138242';
         this.staticQris = process.env.QRIS_STATIC || '';
+    }
+
+    /**
+     * Merchant ID: explicit env override, otherwise the merchant bound to the
+     * logged-in GoBiz session. Never fall back to a hardcoded third-party ID.
+     */
+    get merchantId() {
+        if (process.env.GOPAY_MERCHANT_ID) return process.env.GOPAY_MERCHANT_ID;
+        const session = this.getSessionInfo();
+        return session?.merchant_id || null;
     }
 
     getSessionInfo() {
@@ -58,26 +89,38 @@ class GoPayClient {
         };
     }
 
-    async checkPayment(amount, startTime, trxId = null) {
+    /**
+     * @param {number} amount - invoice total in rupiah
+     * @param {Date|string} startTime - invoice creation time
+     * @param {string|null} trxId - internal invoice trx id
+     * @param {object} [options]
+     * @param {(txId: string) => boolean} [options.isClaimed] - returns true when the GoPay
+     *        transaction is already bound (persistently) to another invoice
+     */
+    async checkPayment(amount, startTime, trxId = null, options = {}) {
         const targetAmount = parseInt(amount, 10);
         if (isNaN(targetAmount) || targetAmount <= 0) {
             return { paid: false, message: 'Nominal tidak valid' };
         }
 
         if (!sessionManager) {
-            return { paid: false, message: 'Sesi GoPay belum tersedia' };
+            return { paid: false, error: true, message: 'Sesi GoPay belum tersedia' };
+        }
+
+        const merchantId = this.merchantId;
+        if (!merchantId) {
+            return { paid: false, error: true, message: 'Merchant ID GoBiz belum diketahui (login ulang atau set GOPAY_MERCHANT_ID)' };
         }
 
         try {
             let headers = await sessionManager.getValidHeaders();
             if (!headers) {
-                return { paid: false, message: 'Token GoPay tidak valid atau belum login' };
+                return { paid: false, error: true, message: 'Token GoPay tidak valid atau belum login' };
             }
 
-            const merchantId = this.merchantId;
             const now = new Date();
             let startTimeMs = startTime ? new Date(startTime).getTime() : (now.getTime() - 24 * 3600 * 1000);
-            startTimeMs = Math.max(0, startTimeMs - (10 * 60 * 1000));
+            startTimeMs = Math.max(0, startTimeMs - MATCH_CLOCK_SKEW_MS);
             const startTimeISO = new Date(startTimeMs).toISOString();
             const endTimeISO = new Date(now.getTime() + 60 * 1000).toISOString();
 
@@ -126,15 +169,14 @@ class GoPayClient {
                 const rawAmount = parseInt(tx.gross_amount || tx.real_gross_amount || tx.amount?.value || tx.amount || 0, 10);
                 const txTimestamp = new Date(tx.transaction_time || tx.settlement_time || tx.created_at || 0).getTime();
                 const txId = tx.id || tx.order_id || tx.wallstreet_transaction_id;
+                if (!txId) continue;
 
-                // Match exact Rupiah or cents (e.g. 1099 or 109900)
-                const isMatch = (
-                    rawAmount === targetAmount ||
-                    rawAmount === targetAmount * 100 ||
-                    Math.round(rawAmount / 100) === targetAmount
-                );
+                const isMatch = amountMatches(rawAmount, targetAmount);
 
                 if (isMatch && txTimestamp >= startTimeMs) {
+                    if (typeof options.isClaimed === 'function' && options.isClaimed(String(txId))) {
+                        continue;
+                    }
                     const existingClaim = claimedTransactions.get(txId);
 
                     if (!existingClaim || (trxId && existingClaim.trxId === trxId)) {
@@ -159,7 +201,7 @@ class GoPayClient {
             return { paid: false, message: 'Menunggu pembayaran masuk' };
         } catch (err) {
             console.error('[GoPayClient] Mutation fetch error:', err.response?.data || err.message);
-            return { paid: false, message: 'Gagal mengecek mutasi GoPay' };
+            return { paid: false, error: true, message: 'Gagal mengecek mutasi GoPay' };
         }
     }
 
@@ -167,7 +209,7 @@ class GoPayClient {
         if (!sessionManager) return [];
         try {
             const headers = await sessionManager.getValidHeaders();
-            if (!headers) return [];
+            if (!headers || !this.merchantId) return [];
 
             const now = new Date();
             const oneDayAgo = new Date(now.getTime() - 24 * 3600 * 1000).toISOString();
@@ -192,4 +234,14 @@ class GoPayClient {
     }
 }
 
+/**
+ * Convert a raw GoBiz amount to rupiah according to GOPAY_AMOUNT_UNIT
+ */
+GoPayClient.prototype.toRupiah = function toRupiah(rawAmount) {
+    const n = parseInt(rawAmount, 10) || 0;
+    return getAmountUnit() === 'rupiah' ? n : Math.round(n / 100);
+};
+
 module.exports = new GoPayClient();
+module.exports.amountMatches = amountMatches;
+module.exports.getAmountUnit = getAmountUnit;

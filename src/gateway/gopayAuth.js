@@ -180,7 +180,7 @@ async function verifyOtp(otpCode, otpToken, formattedPhone = '', uniqueId = null
         const expiresAt = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
 
         // Fetch merchant and outlet info
-        let merchantId = process.env.GOPAY_MERCHANT_ID || 'G538138242';
+        let merchantId = process.env.GOPAY_MERCHANT_ID || null;
         let outletName = 'Outlet GoBiz Merchant';
 
         try {
@@ -258,7 +258,7 @@ async function saveManualSession(rawInput, formattedPhone = '', customMerchantId
     }
 
     const uid = getPersistentUniqueId();
-    let merchantId = customMerchantId || process.env.GOPAY_MERCHANT_ID || 'G538138242';
+    let merchantId = customMerchantId || process.env.GOPAY_MERCHANT_ID || null;
     let outletName = 'Outlet GoBiz Merchant';
 
     // Verify token validity by checking GoBiz config endpoint
