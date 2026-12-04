@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const QRCode = require('qrcode');
 
 /**
@@ -113,32 +114,35 @@ async function generateQRBuffer(text) {
  * @param {number[]} existingPendingAmounts
  */
 function generateUniqueAmount(baseAmount, existingPendingAmounts = []) {
-    let attempts = 0;
-    let uniqueCode = 1;
-    let total = baseAmount;
+    const taken = new Set(existingPendingAmounts);
+    const maxOffset = baseAmount < 1000 ? 5 : 199;
 
+    // Nominal < 1000: prioritaskan offset terkecil (1..5).
+    // Nominal >= 1000: offset acak 1..199, lalu fallback ke pencarian penuh.
+    let candidates;
     if (baseAmount < 1000) {
-        // Offset untuk 50+ s/d < 1000 strictly 1 perak (jika ada pending kembar, increment +2, +3, dst max 5)
-        uniqueCode = 1;
-        while (existingPendingAmounts.includes(baseAmount + uniqueCode) && uniqueCode < 5) {
-            uniqueCode++;
-        }
-        total = baseAmount + uniqueCode;
+        candidates = Array.from({ length: maxOffset }, (_, i) => i + 1);
     } else {
-        // Nominal 1.000 ke atas: offset acak 1 s/d 199 (tidak boleh lebih dari 200)
-        const minOffset = 1;
-        const maxOffset = 199;
-        do {
-            uniqueCode = Math.floor(Math.random() * (maxOffset - minOffset + 1)) + minOffset;
-            total = baseAmount + uniqueCode;
-            attempts++;
-        } while (existingPendingAmounts.includes(total) && attempts < 50);
+        candidates = Array.from({ length: maxOffset }, (_, i) => i + 1);
+        for (let i = candidates.length - 1; i > 0; i--) {
+            const j = crypto.randomInt(i + 1);
+            [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+        }
     }
 
-    return {
-        uniqueCode,
-        totalAmount: total
-    };
+    for (const uniqueCode of candidates) {
+        const total = baseAmount + uniqueCode;
+        if (!taken.has(total)) {
+            return { uniqueCode, totalAmount: total };
+        }
+    }
+
+    // Never hand out a total that is already pending: two invoices with the same
+    // amount cannot be told apart when matching GoPay mutations.
+    const err = new Error('Semua kode unik untuk nominal ini sedang dipakai tagihan lain. Coba lagi beberapa saat.');
+    err.statusCode = 409;
+    err.code = 'UNIQUE_AMOUNT_EXHAUSTED';
+    throw err;
 }
 
 module.exports = {

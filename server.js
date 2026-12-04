@@ -1,6 +1,7 @@
 require('./env-loader');
 
 const crypto = require('crypto');
+const net = require('net');
 const express = require('express');
 const session = require('express-session');
 const cors = require('cors');
@@ -277,6 +278,25 @@ async function handleCreatePayment(req, res) {
         let webhookUrl = req.body.webhook_url || req.body.callback_url || req.body.webhookUrl || '';
         const useUniqueCode = req.body.use_unique_code !== false && req.body.use_unique_code !== 'false';
 
+        // Public Key is meant to be exposed in frontends. It must never be able to
+        // receive signed server-to-server notifications or weaken payment matching.
+        if (authType === 'public_key') {
+            if (webhookUrl) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'WEBHOOK_REQUIRES_SECRET_KEY',
+                    message: 'webhook_url hanya boleh diatur menggunakan Secret Key dari backend merchant.'
+                });
+            }
+            if (!useUniqueCode) {
+                return res.status(403).json({
+                    success: false,
+                    error: 'UNIQUE_CODE_REQUIRED',
+                    message: 'use_unique_code=false hanya boleh digunakan dengan Secret Key.'
+                });
+            }
+        }
+
         // 1. Strict Nominal Validation
         const baseAmount = parseInt(rawNominal, 10);
         if (isNaN(baseAmount) || baseAmount < 50 || baseAmount > 100000000) {
@@ -335,6 +355,12 @@ async function handleCreatePayment(req, res) {
         if (webhookUrl) {
             try {
                 webhookUrl = validateSafeHttpUrl(webhookUrl, 'webhook_url');
+                const host = new URL(webhookUrl).hostname.replace(/^\[|\]$/g, '');
+                const isLiteralPrivate = host === 'localhost' || host.endsWith('.localhost') ||
+                    (net.isIP(host) && webhookEngine.isPrivateAddress(host));
+                if (isLiteralPrivate && process.env.ALLOW_PRIVATE_WEBHOOKS !== 'true') {
+                    throw new Error('webhook_url tidak boleh mengarah ke alamat internal/privat');
+                }
             } catch (urlErr) {
                 return res.status(400).json({ success: false, message: urlErr.message });
             }
@@ -704,7 +730,7 @@ dashboardApp.get('/api/transactions', requireAdminAuth, (req, res) => {
 // Single Transaction Detail (for Drawer)
 dashboardApp.get('/api/transaction/:id', requireAdminAuth, (req, res) => {
     try {
-        const payment = paymentStore.getPayment(req.params.id);
+        const payment = paymentStore.getPayment(req.params.id) || paymentStore.findByOrderId(req.params.id);
         if (!payment) {
             return res.status(404).json({ success: false, message: 'Transaksi tidak ditemukan' });
         }
@@ -771,7 +797,8 @@ dashboardApp.post('/api/test-webhook-dispatch', requireAdminAuth, async (req, re
     };
     try {
         systemLogger.logActivity('TEST_WEBHOOK_DISPATCH', `Uji coba simulasi webhook ke ${webhook_url}`, { webhook_url, amount, order_id }, req);
-        const result = await webhookEngine.sendNotification(testPayment);
+        // Admin-only test tool: allow private targets (e.g. local dev receivers)
+        const result = await webhookEngine.sendNotification(testPayment, null, 'settlement', { allowPrivateTarget: true });
         res.json({
             success: true,
             message: 'Simulasi notifikasi webhook berhasil dikirim ke server merchant',
@@ -838,7 +865,7 @@ dashboardApp.post('/api/create-payment', createPaymentLimiter, handleCreatePayme
 dashboardApp.post('/api/create-qris', createPaymentLimiter, handleCreatePayment);
 
 // Check Payment Status
-dashboardApp.get('/api/check-payment/:id', async (req, res) => {
+dashboardApp.get('/api/check-payment/:id', statusPollLimiter, async (req, res) => {
     const { id } = req.params;
     const result = await paymentStore.checkPaymentStatus(id);
     res.json(result);
@@ -849,8 +876,7 @@ dashboardApp.get('/api/recent-mutations', requireAdminAuth, async (req, res) => 
     try {
         const mutations = await gopayClient.getRecentTransactions(8);
         const formatted = mutations.map(tx => {
-            const rawAmt = parseInt(tx.gross_amount || tx.real_gross_amount || tx.amount || 0, 10);
-            const amount = rawAmt > 100000 ? Math.round(rawAmt / 100) : rawAmt;
+            const amount = gopayClient.toRupiah(tx.gross_amount || tx.real_gross_amount || tx.amount?.value || tx.amount || 0);
             return {
                 id: tx.id || tx.order_id,
                 time: tx.transaction_time || tx.settlement_time,
@@ -931,8 +957,8 @@ async function renderCustomerCheckout(req, res) {
 }
 
 // Enterprise customer checkout route (clean direct path, without /x/)
-paymentApp.get('/payment/:id', renderCustomerCheckout);
-paymentApp.get('/pay/:id', renderCustomerCheckout);
+paymentApp.get('/payment/:id', statusPollLimiter, renderCustomerCheckout);
+paymentApp.get('/pay/:id', statusPollLimiter, renderCustomerCheckout);
 
 // Backward-compatible redirect for legacy /payment/x/:id
 paymentApp.get('/payment/x/:id', (req, res) => {
@@ -940,7 +966,7 @@ paymentApp.get('/payment/x/:id', (req, res) => {
 });
 
 // Full Transparent Invoice API
-paymentApp.get('/api/invoice/:id', async (req, res) => {
+paymentApp.get('/api/invoice/:id', statusPollLimiter, async (req, res) => {
     const { id } = req.params;
     const payment = paymentStore.getPayment(id);
     if (!payment) {
@@ -1029,6 +1055,10 @@ dashboardApp.use((err, req, res, next) => {
 // START SERVERS ON BOTH PORTS
 // ----------------------------------------------------
 if (require.main === module) {
+    // Background verifier: detect payments even when nobody keeps the checkout page open
+    paymentStore.startPaymentPoller();
+    paymentStore.pollPendingPayments().catch(() => {});
+
     dashboardApp.listen(DASHBOARD_PORT, () => {
         console.log('================================================================');
         console.log(`📊 ${APP_NAME} DASHBOARD & KASIR: http://localhost:${DASHBOARD_PORT}`);

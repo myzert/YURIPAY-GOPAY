@@ -91,7 +91,7 @@ router.get('/', requireAuth, async (req, res) => {
                     start_time: startOfDayISO,
                     end_time: now.toISOString(),
                     statuses: 'SETTLEMENT,CAPTURE',
-                    merchant_ids: session.merchant_id || process.env.GOPAY_MERCHANT_ID || 'G538138242'
+                    merchant_ids: process.env.GOPAY_MERCHANT_ID || session.merchant_id
                 },
                 timeout: 6000
             });
@@ -220,7 +220,7 @@ router.get('/mutasi', requireAuth, async (req, res) => {
                     end_time: now.toISOString(),
                     statuses: 'SETTLEMENT,CAPTURE,REFUND,PARTIAL_REFUND',
                     payment_types: 'QRIS,GOPAY,OFFLINE_CREDIT_CARD,OFFLINE_DEBIT_CARD,CREDIT_CARD',
-                    merchant_ids: session.merchant_id || process.env.GOPAY_MERCHANT_ID || 'G538138242'
+                    merchant_ids: process.env.GOPAY_MERCHANT_ID || session.merchant_id
                 },
                 timeout: 8000
             });
@@ -357,7 +357,7 @@ router.post('/orders/manual-approve/:invoice', requireAuth, (req, res) => {
 router.get('/settings', requireAuth, async (req, res) => {
     const apiKey = db.getSetting('gopay_api_key', process.env.GOPAY_API_KEY || 'YOUR_GOPAY_API_KEY');
     const qrisStatic = db.getSetting('qris_static', process.env.QRIS_STATIC || '');
-    const merchantId = db.getSetting('gopay_merchant_id', process.env.GOPAY_MERCHANT_ID || 'G538138242');
+    const merchantId = db.getSetting('gopay_merchant_id', process.env.GOPAY_MERCHANT_ID || '');
     const isGatewayLive = await gopayClient.checkHealth();
 
     res.render('settings', {
