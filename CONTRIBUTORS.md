@@ -56,6 +56,14 @@ Terima kasih tak terhingga kepada seluruh kontributor hebat yang telah mendedika
         <br />
         <a href="https://github.com/myzert/YURIPAY-GOPAY/commits?author=GTPSHAX" title="Dokumentasi">📖</a> <a href="https://github.com/myzert/YURIPAY-GOPAY/commits?author=GTPSHAX" title="Runtime & Infrastruktur">🚇</a> <a href="https://github.com/myzert/YURIPAY-GOPAY/commits?author=GTPSHAX" title="Kode Backend / Frontend">💻</a> <a href="https://github.com/myzert/YURIPAY-GOPAY/commits?author=GTPSHAX" title="Code Review">👀</a>
       </td>
+      <td align="center" valign="top" width="180">
+        <a href="https://github.com/iRELDevz">
+          <img src="https://avatars.githubusercontent.com/u/276938068?v=4" width="100px;" alt="iRELDevz" style="border-radius: 50%; box-shadow: 0 4px 10px rgba(0,0,0,0.15);" /><br />
+          <sub><b>iRELDevz</b></sub>
+        </a>
+        <br />
+        <a href="https://github.com/myzert/YURIPAY-GOPAY/commits?author=iRELDevz" title="Kode Backend / Frontend">💻</a>
+      </td>
     </tr>
   </tbody>
 </table>
