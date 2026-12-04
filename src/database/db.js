@@ -10,13 +10,18 @@ if (!fs.existsSync(dbDir)) {
 }
 
 let db;
+// True when better-sqlite3 could not be loaded and the JSON compatibility engine is in use
+let usingFallbackEngine = false;
 try {
     const Database = require('better-sqlite3');
     db = new Database(dbPath);
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
 } catch (nativeErr) {
+    usingFallbackEngine = true;
     console.warn('[Database] Native better-sqlite3 not available. Using persistent JSON-backed SQLite compatibility engine.');
+    console.warn(`[Database] Reason: ${nativeErr.message}`);
+    console.warn('[Database] The compatibility engine only emulates the queries this gateway uses and rewrites the whole store on every change. Fix the better-sqlite3 installation (npm rebuild better-sqlite3) for production use.');
 
     // In-memory table store backed by JSON
     const tables = {
@@ -50,6 +55,60 @@ try {
         } catch (e) {}
     };
 
+    // UPDATE emulation for yuripay_payments. Supports the one shape the gateway uses:
+    //   UPDATE yuripay_payments SET col = <?|'text'|number|NULL>[, ...]
+    //   WHERE col = <?|'text'|number> [AND col = ...] [AND col IS NULL]
+    // WHERE guards (e.g. AND status = 'PENDING') and the UNIQUE(gopay_tx_id) rule are
+    // enforced like SQLite does, and `changes` reports the rows actually updated.
+    const emulatePaymentUpdate = (sql, params) => {
+        const flat = sql.replace(/\s+/g, ' ').trim();
+        const match = /^update yuripay_payments set (.+?) where (.+)$/i.exec(flat);
+        if (!match) return { changes: 0 };
+
+        const bound = [...params];
+        const literal = (token) => {
+            const t = token.trim();
+            if (t === '?') return bound.shift();
+            if (/^null$/i.test(t)) return null;
+            if (/^'.*'$/.test(t)) return t.slice(1, -1);
+            return Number(t);
+        };
+
+        // SET placeholders are bound before WHERE placeholders, as in SQL
+        const assignments = match[1].split(',').map((part) => {
+            const eq = part.indexOf('=');
+            return [part.slice(0, eq).trim().toLowerCase(), literal(part.slice(eq + 1))];
+        });
+        const conditions = match[2].split(/\s+and\s+/i).map((part) => {
+            const isNull = /^(\w+) is null$/i.exec(part.trim());
+            if (isNull) {
+                const col = isNull[1].toLowerCase();
+                return (row) => row[col] === null || row[col] === undefined;
+            }
+            const eq = part.indexOf('=');
+            const col = part.slice(0, eq).trim().toLowerCase();
+            const value = literal(part.slice(eq + 1));
+            return (row) => row[col] === value;
+        });
+
+        let changes = 0;
+        for (const row of tables.yuripay_payments.values()) {
+            if (!conditions.every((test) => test(row))) continue;
+            for (const [col, value] of assignments) {
+                if (col !== 'gopay_tx_id' || !value) continue;
+                for (const other of tables.yuripay_payments.values()) {
+                    if (other !== row && other.gopay_tx_id === value) {
+                        throw new Error('UNIQUE constraint failed: yuripay_payments.gopay_tx_id');
+                    }
+                }
+            }
+            for (const [col, value] of assignments) row[col] = value;
+            changes++;
+        }
+        if (changes > 0) saveJson();
+        return { changes };
+    };
+
     db = {
         pragma: () => [],
         exec: () => {},
@@ -69,6 +128,19 @@ try {
                     }
                     if (lower.includes('from yuripay_payments')) {
                         let rows = Array.from(tables.yuripay_payments.values());
+                        if (lower.includes("status = 'expired' and expires_at > ?")) {
+                            // Reserved totals: PENDING, or EXPIRED within the reuse cooldown
+                            const cutoff = String(params[0] || '');
+                            return rows.filter(r => r.status === 'PENDING' || (r.status === 'EXPIRED' && String(r.expires_at || '') > cutoff));
+                        }
+                        if (lower.includes('webhook_next_at <= ?')) {
+                            // Queued webhooks whose retry time has come
+                            const nowIso = String(params[0] || '');
+                            return rows
+                                .filter(r => !r.webhook_sent && r.webhook_event && r.webhook_next_at && String(r.webhook_next_at) <= nowIso)
+                                .sort((a, b) => String(a.webhook_next_at).localeCompare(String(b.webhook_next_at)))
+                                .slice(0, 20);
+                        }
                         if (lower.includes("status = 'pending'")) {
                             rows = rows.filter(r => r.status === 'PENDING');
                         }
@@ -124,7 +196,7 @@ try {
                     if (lower.includes('from yuripay_payments') && lower.includes('count(*) as total_count')) {
                         const allRows = Array.from(tables.yuripay_payments.values());
                         const todayStr = new Date().toISOString().slice(0, 10);
-                        const isToday = lower.includes("date(created_at) = date('now')");
+                        const isToday = lower.includes("date(created_at) = date('now')") || lower.includes('created_at >= ?');
                         const filtered = isToday ? allRows.filter(r => (r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : '') === todayStr) : allRows;
                         let total_volume = 0;
                         let paid_count = 0;
@@ -184,10 +256,13 @@ try {
                         return tables.yuripay_payments.get(params[0]);
                     }
                     if (lower.includes('from yuripay_payments where order_id = ?')) {
+                        // ORDER BY created_at DESC LIMIT 1: the newest invoice of the order
+                        let newest;
                         for (const p of tables.yuripay_payments.values()) {
-                            if (p.order_id === params[0]) return p;
+                            if (p.order_id !== params[0]) continue;
+                            if (!newest || new Date(p.created_at || 0) >= new Date(newest.created_at || 0)) newest = p;
                         }
-                        return undefined;
+                        return newest;
                     }
                     if (lower.includes('from users where discord_id = ?')) {
                         return tables.users.get(params[0]);
@@ -218,12 +293,24 @@ try {
                             qr_image: params[12],
                             status: params[13] || 'PENDING',
                             webhook_sent: 0,
+                            webhook_event: null,
+                            webhook_attempts: 0,
+                            webhook_next_at: null,
                             gopay_tx_id: null,
                             created_at: params[14] || new Date().toISOString(),
                             expires_at: params[15],
                             paid_at: null,
                             transaction_data: null
                         };
+                        // UNIQUE(order_id) WHERE status IN ('PENDING', 'PAID')
+                        const isActive = row.status === 'PENDING' || row.status === 'PAID';
+                        if (isActive && row.order_id) {
+                            for (const other of tables.yuripay_payments.values()) {
+                                if (other.order_id === row.order_id && (other.status === 'PENDING' || other.status === 'PAID')) {
+                                    throw new Error('UNIQUE constraint failed: yuripay_payments.order_id');
+                                }
+                            }
+                        }
                         tables.yuripay_payments.set(row.id, row);
                         saveJson();
                         return { changes: 1 };
@@ -247,56 +334,7 @@ try {
                         return { changes: 1, lastInsertRowid: logId };
                     }
                     if (lower.includes('update yuripay_payments')) {
-                        if (lower.includes("set status = 'paid'") && lower.includes('gopay_tx_id = ?')) {
-                            const [tx_data, paid_at, gopay_tx_id, id] = params;
-                            const existing = tables.yuripay_payments.get(id);
-                            if (existing && (!lower.includes("status = 'pending'") || existing.status === 'PENDING')) {
-                                if (gopay_tx_id) {
-                                    for (const other of tables.yuripay_payments.values()) {
-                                        if (other.id !== id && other.gopay_tx_id === gopay_tx_id) {
-                                            throw new Error('UNIQUE constraint failed: yuripay_payments.gopay_tx_id');
-                                        }
-                                    }
-                                }
-                                existing.status = 'PAID';
-                                existing.transaction_data = tx_data;
-                                existing.paid_at = paid_at;
-                                existing.gopay_tx_id = gopay_tx_id;
-                                tables.yuripay_payments.set(id, existing);
-                                saveJson();
-                                return { changes: 1 };
-                            }
-                            return { changes: 0 };
-                        } else if (lower.includes('set status = ?') && lower.includes('where id = ?')) {
-                            const [status, paid_at, tx_data, id] = params;
-                            const existing = tables.yuripay_payments.get(id);
-                            if (existing) {
-                                existing.status = status;
-                                if (paid_at) existing.paid_at = paid_at;
-                                if (tx_data) existing.transaction_data = tx_data;
-                                tables.yuripay_payments.set(id, existing);
-                                saveJson();
-                            }
-                        } else if (lower.includes('set webhook_sent = 1') && lower.includes('where id = ?')) {
-                            const id = params[0];
-                            const existing = tables.yuripay_payments.get(id);
-                            if (existing) {
-                                existing.webhook_sent = 1;
-                                tables.yuripay_payments.set(id, existing);
-                                saveJson();
-                            }
-                        } else if (lower.includes('set auth_scope = ?') && lower.includes('where id = ?')) {
-                            const [authScope, id] = params;
-                            const existing = tables.yuripay_payments.get(id);
-                            if (existing && (!lower.includes('auth_scope is null') || !existing.auth_scope)) {
-                                existing.auth_scope = authScope;
-                                tables.yuripay_payments.set(id, existing);
-                                saveJson();
-                                return { changes: 1 };
-                            }
-                            return { changes: 0 };
-                        }
-                        return { changes: 1 };
+                        return emulatePaymentUpdate(sql, params);
                     }
                     return { changes: 1, lastInsertRowid: Date.now() };
                 }
@@ -694,6 +732,7 @@ function getDashboardStats() {
 
 module.exports = {
     db,
+    isFallback: usingFallbackEngine,
     getUser,
     setUserVerified,
     updateBalance,

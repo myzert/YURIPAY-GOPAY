@@ -76,16 +76,27 @@ function timingSafeStringEqual(a, b) {
 /**
  * Check if a stored PBKDF2 hash corresponds to any known insecure default password
  */
+// The check below costs one PBKDF2 run per known default password, and its
+// answer only changes when the stored hash changes. Without this cache every
+// login attempt blocked the event loop for the whole list.
+let knownDefaultCheck = { key: null, result: false };
+
 function isHashOfKnownDefault(storedHashHex, salt) {
     if (!storedHashHex || !salt) return false;
+    const key = `${salt}:${storedHashHex}`;
+    if (knownDefaultCheck.key === key) return knownDefaultCheck.result;
+
     const storedBuf = Buffer.from(storedHashHex, 'hex');
+    let result = false;
     for (const pw of KNOWN_INSECURE_PASSWORDS) {
         const candidateBuf = Buffer.from(hashPassword(pw, salt), 'hex');
         if (candidateBuf.length === storedBuf.length && crypto.timingSafeEqual(candidateBuf, storedBuf)) {
-            return true;
+            result = true;
+            break;
         }
     }
-    return false;
+    knownDefaultCheck = { key, result };
+    return result;
 }
 
 /**

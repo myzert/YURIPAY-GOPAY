@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "login": "node login.js",
-    "test": "node --test tests/*.test.js",
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
     "docs:build": "node -e \"const { getSwaggerSpec } = require('./src/gateway/swaggerDoc'); const fs = require('fs'); fs.mkdirSync('docs', { recursive: true }); fs.writeFileSync('docs/swagger.json', JSON.stringify(getSwaggerSpec(), null, 2)); console.log('Generated docs/swagger.json');\""
   },
   "keywords": [

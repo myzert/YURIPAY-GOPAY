@@ -26,11 +26,18 @@ jobs:
   update-contributors:
     # Hanya jalan jika:
     # 1. PR di-merge ke main (bukan dari bot), ATAU
-    # 2. Komentar berisi perintah @all-contributors please add @... atau /add-contributor @..., ATAU
+    # 2. Komentar dari OWNER/MEMBER/COLLABORATOR berisi perintah
+    #    @all-contributors please add @... atau /add-contributor @..., ATAU
     # 3. Dijalankan manual via workflow_dispatch
+    #
+    # KEAMANAN: job ini memegang token dengan izin tulis ke main. Isi komentar,
+    # nama pengguna, dan input lain TIDAK BOLEH disisipkan langsung ke skrip
+    # lewat ${{ ... }}; semuanya diteruskan sebagai variabel environment.
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.merged == true && !endsWith(github.event.pull_request.user.login, '[bot]')) ||
-      (github.event_name == 'issue_comment' && (contains(github.event.comment.body, '@all-contributors please add @') || startsWith(github.event.comment.body, '/add-contributor'))) ||
+      (github.event_name == 'issue_comment' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+        (contains(github.event.comment.body, '@all-contributors please add @') || startsWith(github.event.comment.body, '/add-contributor'))) ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
 
@@ -50,42 +57,56 @@ jobs:
         id: process
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          INPUT_USERNAME: ${{ github.event.inputs.username }}
+          INPUT_CONTRIBUTIONS: ${{ github.event.inputs.contributions }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
         run: |
-          EVENT_NAME="${{ github.event_name }}"
           TARGET_USER=""
           CONTRIBUTIONS="code,doc"
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            TARGET_USER="${{ github.event.pull_request.user.login }}"
+            TARGET_USER="$PR_AUTHOR"
             CONTRIBUTIONS="code,doc"
             echo "Menambahkan author dari PR yang di-merge: $TARGET_USER"
 
           elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TARGET_USER="${{ github.event.inputs.username }}"
-            CONTRIBUTIONS="${{ github.event.inputs.contributions }}"
+            TARGET_USER="$INPUT_USERNAME"
+            CONTRIBUTIONS="$INPUT_CONTRIBUTIONS"
             echo "Manual trigger untuk user: $TARGET_USER ($CONTRIBUTIONS)"
 
           elif [ "$EVENT_NAME" = "issue_comment" ]; then
-            COMMENT="${{ github.event.comment.body }}"
-            echo "Memproses komentar: $COMMENT"
+            # Hanya baris pertama komentar yang diproses
+            COMMENT=$(printf '%s' "$COMMENT_BODY" | head -n 1)
 
             # Tangani format: @all-contributors please add @username for code,doc
             # atau: /add-contributor @username code,doc
-            USER_MATCH=$(echo "$COMMENT" | grep -oE '@[a-zA-Z0-9_-]+' | sed -n '2p')
+            USER_MATCH=$(printf '%s' "$COMMENT" | grep -oE '@[a-zA-Z0-9_-]+' | sed -n '2p')
             if [ -z "$USER_MATCH" ]; then
-              USER_MATCH=$(echo "$COMMENT" | grep -oE '@[a-zA-Z0-9_-]+' | head -n 1)
+              USER_MATCH=$(printf '%s' "$COMMENT" | grep -oE '@[a-zA-Z0-9_-]+' | head -n 1)
             fi
 
             # Ambil jenis kontribusi jika ada kata kunci 'for'
-            if echo "$COMMENT" | grep -iq "for "; then
-              PARSED_CONTRIB=$(echo "$COMMENT" | sed -n 's/.*for //ip' | tr -d ' ' | tr -d '.')
+            if printf '%s' "$COMMENT" | grep -iq "for "; then
+              PARSED_CONTRIB=$(printf '%s' "$COMMENT" | sed -n 's/.*for //ip' | tr -d ' ' | tr -d '.')
               if [ -n "$PARSED_CONTRIB" ]; then
                 CONTRIBUTIONS="$PARSED_CONTRIB"
               fi
             fi
 
-            TARGET_USER=$(echo "$USER_MATCH" | tr -d '@')
-            echo "Target user dari komentar: $TARGET_USER ($CONTRIBUTIONS)"
+            TARGET_USER=$(printf '%s' "$USER_MATCH" | tr -d '@')
+            echo "Target user dari komentar: $TARGET_USER"
+          fi
+
+          # Validasi ketat sebelum nilai dipakai di git, Markdown, atau langkah berikutnya
+          if ! printf '%s' "$TARGET_USER" | grep -qE '^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$'; then
+            echo "Username GitHub tidak valid."
+            exit 1
+          fi
+          if ! printf '%s' "$CONTRIBUTIONS" | grep -qE '^[A-Za-z0-9]+(,[A-Za-z0-9]+)*$'; then
+            echo "Jenis kontribusi tidak valid, memakai bawaan: code,doc"
+            CONTRIBUTIONS="code,doc"
           fi
 
           if [ -n "$TARGET_USER" ]; then
@@ -98,12 +119,14 @@ jobs:
           fi
 
       - name: Commit and Push Changes
+        env:
+          TARGET_USER: ${{ steps.process.outputs.target_user }}
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .all-contributorsrc CONTRIBUTORS.md
           if ! git diff --cached --quiet; then
-            git commit -m "docs(contributors): otomatis menambahkan @${{ steps.process.outputs.target_user }} [skip ci]"
+            git commit -m "docs(contributors): otomatis menambahkan @${TARGET_USER} [skip ci]"
             git push origin main
           else
             echo "Tidak ada perubahan pada daftar kontributor."
@@ -112,10 +135,13 @@ jobs:
       - name: Reply to Issue / PR Comment
         if: github.event_name == 'issue_comment'
         uses: actions/github-script@v7
+        env:
+          TARGET_USER: ${{ steps.process.outputs.target_user }}
+          CONTRIBUTIONS: ${{ steps.process.outputs.contributions }}
         with:
           script: |
-            const user = '${{ steps.process.outputs.target_user }}';
-            const contributions = '${{ steps.process.outputs.contributions }}';
+            const user = process.env.TARGET_USER;
+            const contributions = process.env.CONTRIBUTIONS;
             github.rest.issues.createComment({
               issue_number: context.issue.number,
               owner: context.repo.owner,

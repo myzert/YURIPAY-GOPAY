@@ -88,12 +88,23 @@ if (trustProxyEnabled) {
 /**
  * Resolve client IP safely (only honors X-Forwarded-For when TRUST_PROXY is explicitly enabled)
  */
+let warnedAboutUntrustedProxy = false;
+
 function getClientIp(req) {
     if (trustProxyEnabled && req.ip) {
         return req.ip;
     }
+    if (!warnedAboutUntrustedProxy && req.headers && req.headers['x-forwarded-for']) {
+        // Behind a reverse proxy every visitor shares the proxy's address, so the
+        // rate limiters would throttle all of them as one client.
+        warnedAboutUntrustedProxy = true;
+        console.warn('[Security] Permintaan membawa header X-Forwarded-For tetapi TRUST_PROXY belum aktif. Jika YuriPay berjalan di belakang reverse proxy (Nginx/Cloudflare), set TRUST_PROXY=true agar rate limiter membaca IP pengunjung, bukan IP proxy.');
+    }
     return req.socket?.remoteAddress || req.ip || 'unknown';
 }
+
+// Public status polls may reuse a GoBiz mutation list fetched at most this long ago
+const STATUS_SNAPSHOT_MAX_AGE_MS = Math.max(0, parseInt(process.env.PAYMENT_STATUS_CACHE_MS || '2000', 10) || 0);
 
 // Check if running in a Serverless environment (Vercel, AWS Lambda, Netlify)
 const isServerless = !!(
@@ -208,18 +219,28 @@ dashboardApp.use(session({
     cookie: {
         maxAge: 7 * 24 * 60 * 60 * 1000, // 7 Days
         httpOnly: true,
-        sameSite: 'lax'
+        sameSite: 'lax',
+        // Secure cookie whenever the request arrived over HTTPS (needs TRUST_PROXY behind a TLS proxy)
+        secure: 'auto'
     }
 }));
 
-// Admin Authentication Guard Middleware
-function requireAdminAuth(req, res, next) {
-    if (
+/**
+ * An admin session only counts while it was issued for the current credentials:
+ * changing the email/password invalidates every older session.
+ */
+function hasValidAdminSession(req) {
+    return !!(
         req.session &&
         req.session.isAdmin &&
         req.session.credentialVersion &&
         req.session.credentialVersion === adminAuth.getCredentialVersion()
-    ) {
+    );
+}
+
+// Admin Authentication Guard Middleware
+function requireAdminAuth(req, res, next) {
+    if (hasValidAdminSession(req)) {
         return next();
     }
     if (req.session && req.session.isAdmin) {
@@ -246,7 +267,8 @@ paymentApp.set('view engine', 'ejs');
 async function handleCreatePayment(req, res) {
     try {
         // 0. Authorization & Token Verification (Admin Session, Secret Key, or Public Key)
-        const isSessionAdmin = req.session && req.session.isAdmin;
+        // Same rule as requireAdminAuth: a session from before a credential change is not an admin
+        const isSessionAdmin = hasValidAdminSession(req);
         const token = apiKeyManager.extractToken(req);
         let authType = 'session_admin';
 
@@ -299,10 +321,11 @@ async function handleCreatePayment(req, res) {
 
         // 1. Strict Nominal Validation
         const baseAmount = parseInt(rawNominal, 10);
-        if (isNaN(baseAmount) || baseAmount < 50 || baseAmount > 100000000) {
+        const minNominal = paymentStore.getMinNominal();
+        if (isNaN(baseAmount) || baseAmount < minNominal || baseAmount > 100000000) {
             return res.status(400).json({
                 success: false,
-                message: 'Nominal pembayaran tidak valid (Minimal Rp 50, Maksimal Rp 100.000.000)'
+                message: `Nominal pembayaran tidak valid (Minimal Rp ${minNominal.toLocaleString('id-ID')}, Maksimal Rp 100.000.000)`
             });
         }
 
@@ -867,7 +890,7 @@ dashboardApp.post('/api/create-qris', createPaymentLimiter, handleCreatePayment)
 // Check Payment Status
 dashboardApp.get('/api/check-payment/:id', statusPollLimiter, async (req, res) => {
     const { id } = req.params;
-    const result = await paymentStore.checkPaymentStatus(id);
+    const result = await paymentStore.checkPaymentStatus(id, { maxAgeMs: STATUS_SNAPSHOT_MAX_AGE_MS });
     res.json(result);
 });
 
@@ -936,7 +959,7 @@ async function renderCustomerCheckout(req, res) {
     // If still PENDING, run a quick check with GoPay before rendering
     if (payment.status === 'PENDING') {
         try {
-            await paymentStore.checkPaymentStatus(id);
+            await paymentStore.checkPaymentStatus(id, { maxAgeMs: STATUS_SNAPSHOT_MAX_AGE_MS });
             payment = paymentStore.getPayment(id);
         } catch (e) {
             console.warn('[Checkout SSR check warning]:', e.message);
@@ -982,13 +1005,13 @@ paymentApp.get('/api/invoice/:id', statusPollLimiter, async (req, res) => {
 // Public Status Poller for Customer Checkout Page (Rate Limited)
 paymentApp.get('/api/payment-status/:id', statusPollLimiter, async (req, res) => {
     const { id } = req.params;
-    const result = await paymentStore.checkPaymentStatus(id);
+    const result = await paymentStore.checkPaymentStatus(id, { maxAgeMs: STATUS_SNAPSHOT_MAX_AGE_MS });
     res.json(result);
 });
 
 paymentApp.get('/api/check-payment/:id', statusPollLimiter, async (req, res) => {
     const { id } = req.params;
-    const result = await paymentStore.checkPaymentStatus(id);
+    const result = await paymentStore.checkPaymentStatus(id, { maxAgeMs: STATUS_SNAPSHOT_MAX_AGE_MS });
     res.json(result);
 });
 
@@ -1059,7 +1082,12 @@ if (require.main === module) {
     paymentStore.startPaymentPoller();
     paymentStore.pollPendingPayments().catch(() => {});
 
-    dashboardApp.listen(DASHBOARD_PORT, () => {
+    const database = require('./src/database/db');
+    if (database.isFallback) {
+        systemLogger.logSystem('DB_FALLBACK_ENGINE', 'better-sqlite3 gagal dimuat: gateway berjalan dengan mesin kompatibilitas JSON. Perbaiki instalasi better-sqlite3 untuk produksi.', 'WARNING');
+    }
+
+    const dashboardServer = dashboardApp.listen(DASHBOARD_PORT, () => {
         console.log('================================================================');
         console.log(`📊 ${APP_NAME} DASHBOARD & KASIR: http://localhost:${DASHBOARD_PORT}`);
         console.log(`🔐 Admin: ${adminAuth.getAdminEmail()} (PBKDF2 Password Protected)`);
@@ -1068,12 +1096,34 @@ if (require.main === module) {
         systemLogger.logSystem('SERVER_START', `${APP_NAME} Dashboard berjalan pada port ${DASHBOARD_PORT}`, 'SUCCESS');
     });
 
-    paymentApp.listen(PAYMENT_PORT, () => {
+    const paymentServer = paymentApp.listen(PAYMENT_PORT, () => {
         console.log('================================================================');
         console.log(`💳 ${APP_NAME} CUSTOMER GATEWAY: http://localhost:${PAYMENT_PORT}/payment/:uuid`);
         console.log(`🔐 Port Customer Terpisah (Bebas dari Bocoran Token/Rahasia)`);
         console.log('================================================================');
     });
+
+    // Graceful shutdown: stop polling, let in-flight requests finish, close the database.
+    // Webhooks still owed stay queued in the database and are retried after restart.
+    let shuttingDown = false;
+    const shutdown = (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[System] ${signal} diterima, menghentikan layanan...`);
+        paymentStore.stopPaymentPoller();
+
+        const finish = () => {
+            try { database.db.close(); } catch (e) {}
+            process.exit(0);
+        };
+        let open = 2;
+        const onClosed = () => { if (--open === 0) finish(); };
+        dashboardServer.close(onClosed);
+        paymentServer.close(onClosed);
+        setTimeout(finish, 5000).unref();
+    };
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 module.exports = {
