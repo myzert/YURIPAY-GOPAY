@@ -314,8 +314,8 @@ describe('YURIPAY Payment Integrity Hardening', () => {
         }
     });
 
-    it('R-F10: legacy NULL auth_scope orders are locked to first claimant across PENDING, PAID, and EXPIRED', async () => {
-        const insertLegacy = (status, webhookUrl = null) => {
+    it('R-F10: legacy orders without a verifiable owner cannot be claimed by a Public Key', async () => {
+        const insertLegacy = (status, { webhookUrl = null, authScope = null } = {}) => {
             const id = crypto.randomUUID();
             const orderId = `LEG-${status}-${uid()}`;
             const now = new Date();
@@ -328,41 +328,44 @@ describe('YURIPAY Payment Integrity Hardening', () => {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
             `).run(
                 id, orderId, `TRX-${uid()}`, 10000, 11, 10011,
-                'Legacy Order', null, webhookUrl, 'anime', null, '000201', 'data:image/png;base64,AA==',
+                'Legacy Order', null, webhookUrl, 'anime', authScope, '000201', 'data:image/png;base64,AA==',
                 status, now.toISOString(), expiresAt.toISOString()
             );
             return { id, orderId };
         };
+        const isConflict = (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT';
 
-        for (const status of ['PENDING', 'PAID', 'EXPIRED']) {
-            const { orderId } = insertLegacy(status);
-            const p1 = await paymentStore.createPayment({
-                nominal: 10000,
-                orderId,
-                authScope: 'public_key:pub111111111',
-            });
-            assert.equal(p1.orderId, orderId);
+        for (const legacyScope of [null, 'legacy:unknown']) {
+            for (const status of ['PENDING', 'PAID', 'EXPIRED']) {
+                const { id, orderId } = insertLegacy(status, { authScope: legacyScope });
 
-            await assert.rejects(
-                paymentStore.createPayment({
-                    nominal: 10000,
-                    orderId,
-                    authScope: 'public_key:pub222222222',
-                }),
-                (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT',
-                `second public key must get 409 on legacy ${status} order`
-            );
+                // Public Key must never be the first claimant of an unverifiable order
+                for (const pk of ['public_key:pub111111111', 'public_key:pub222222222']) {
+                    await assert.rejects(
+                        paymentStore.createPayment({ nominal: 10000, orderId, authScope: pk }),
+                        isConflict,
+                        `${pk} must get 409 on legacy(${legacyScope}) ${status} order`
+                    );
+                }
+                const row = db.db.prepare('SELECT auth_scope FROM yuripay_payments WHERE id = ?').get(id);
+                assert.equal(row.auth_scope || null, legacyScope, 'rejected public claim must not bind the order');
+
+                // The real merchant can still access it afterwards
+                if (status !== 'EXPIRED') {
+                    const merchant = await paymentStore.createPayment({ nominal: 10000, orderId, authScope: 'secret_key:merchant111' });
+                    assert.equal(merchant.id, id, `merchant must still reach legacy ${status} order`);
+                    await assert.rejects(
+                        paymentStore.createPayment({ nominal: 10000, orderId, authScope: 'public_key:pub111111111' }),
+                        isConflict
+                    );
+                }
+            }
         }
 
-        const withWebhook = insertLegacy('PENDING', 'https://merchant.example.test/hook');
+        const withWebhook = insertLegacy('PENDING', { webhookUrl: 'https://merchant.example.test/hook' });
         await assert.rejects(
-            paymentStore.createPayment({
-                nominal: 10000,
-                orderId: withWebhook.orderId,
-                authScope: 'public_key:pub111111111',
-            }),
-            (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT',
-            'public key must not claim legacy order that has webhook_url'
+            paymentStore.createPayment({ nominal: 10000, orderId: withWebhook.orderId, authScope: 'public_key:pub111111111' }),
+            isConflict
         );
         const merchantClaim = await paymentStore.createPayment({
             nominal: 10000,
@@ -370,6 +373,30 @@ describe('YURIPAY Payment Integrity Hardening', () => {
             authScope: 'secret_key:merchant111',
         });
         assert.equal(merchantClaim.id, withWebhook.id);
+    });
+
+    it('F-10: Public Key replay only returns its own still-PENDING invoice', async () => {
+        const isConflict = (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT';
+        const orderId = `PK-${uid()}`;
+        const pk = 'public_key:pubAAAAAAAAAA';
+        const base = randomBase();
+        const first = await paymentStore.createPayment({ nominal: base, orderId, authScope: pk });
+
+        const replay = await paymentStore.createPayment({ nominal: base, orderId, authScope: pk });
+        assert.equal(replay.id, first.id, 'same Public Key + same params while PENDING is idempotent');
+
+        await assert.rejects(paymentStore.createPayment({ nominal: base + 1, orderId, authScope: pk }), isConflict);
+        await assert.rejects(paymentStore.createPayment({ nominal: base, orderId, authScope: 'public_key:pubBBBBBBBBBB' }), isConflict);
+        await assert.rejects(paymentStore.createPayment({ nominal: base, orderId, authScope: 'secret_key:merchant111' }), isConflict);
+
+        db.db.prepare("UPDATE yuripay_payments SET status = 'PAID' WHERE id = ?").run(first.id);
+        const mem = paymentStore.getPayment(first.id);
+        if (mem) mem.status = 'PAID';
+        await assert.rejects(
+            paymentStore.createPayment({ nominal: base, orderId, authScope: pk }),
+            isConflict,
+            'settled invoice must not be disclosed through Public Key replay'
+        );
     });
 
     it('R-F04: rotating API keys revokes old env secret, API_KEY, and env public keys', async () => {

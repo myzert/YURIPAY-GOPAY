@@ -93,8 +93,12 @@ function initPaymentTable() {
         if (!columns.includes('auth_scope')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN auth_scope TEXT;");
         }
+        // Pre-auth_scope rows: a webhook_url could only be set by the merchant backend,
+        // everything else has no verifiable owner and is locked as legacy:unknown
+        // (only the merchant — Secret Key / admin session — may claim it).
         try {
             db.db.exec("UPDATE yuripay_payments SET auth_scope = 'legacy:merchant' WHERE auth_scope IS NULL AND webhook_url IS NOT NULL AND webhook_url != '';");
+            db.db.exec("UPDATE yuripay_payments SET auth_scope = 'legacy:unknown' WHERE auth_scope IS NULL;");
         } catch (backfillErr) {}
         if (!columns.includes('gopay_tx_id')) {
             db.db.exec("ALTER TABLE yuripay_payments ADD COLUMN gopay_tx_id TEXT;");
@@ -212,6 +216,18 @@ function mapRowToPayment(row) {
  * Validate idempotent reuse vs conflict for an existing orderId
  */
 function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl }) {
+    const incomingIsPublic = String(authScope || '').startsWith('public_key');
+    // Unverifiable legacy owner: never hand it to anyone but the merchant.
+    if (isUnverifiedOwner(existing.authScope) && ownerClass(authScope) !== 'merchant') {
+        throw orderConflictError();
+    }
+    // F-10 access boundary: the Public Key is published in frontends, so "same
+    // Public Key" is not proof of identity. A Public Key replay may only get back
+    // a still-payable PENDING invoice it created itself; settled invoices (PAID)
+    // are only disclosed to the merchant (Secret Key / admin session).
+    if (incomingIsPublic && existing.status !== 'PENDING') {
+        throw orderConflictError();
+    }
     const existingOwner = ownerClass(existing.authScope);
     const incomingOwner = ownerClass(authScope);
     const scopeMismatch = existingOwner && incomingOwner && existingOwner !== incomingOwner;
@@ -230,9 +246,28 @@ function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl 
  * Ownership class of an auth scope. Secret Key / admin session are the merchant
  * itself (stable across key rotation); each Public Key is a separate, untrusted owner.
  */
+const LEGACY_UNKNOWN_SCOPE = 'legacy:unknown';
+
 function ownerClass(scope) {
     if (!scope) return null;
+    if (scope === LEGACY_UNKNOWN_SCOPE) return LEGACY_UNKNOWN_SCOPE;
     return String(scope).startsWith('public_key') ? String(scope) : 'merchant';
+}
+
+/**
+ * An order with no verifiable owner (NULL auth_scope from before scoping existed,
+ * or legacy:unknown after migration) must never be claimed by a Public Key:
+ * the first claimant cannot be proven to be the order's real owner.
+ */
+function isUnverifiedOwner(scope) {
+    return !scope || scope === LEGACY_UNKNOWN_SCOPE;
+}
+
+function orderConflictError() {
+    const err = new Error('order_id sudah digunakan oleh pemilik/otorisasi lain');
+    err.statusCode = 409;
+    err.code = 'ORDER_ID_CONFLICT';
+    return err;
 }
 
 /**
@@ -242,12 +277,7 @@ function ownerClass(scope) {
 function checkOrderOwnership(existing, authScope) {
     const a = ownerClass(existing.authScope);
     const b = ownerClass(authScope);
-    if (a && b && a !== b) {
-        const err = new Error('order_id sudah digunakan oleh pemilik/otorisasi lain');
-        err.statusCode = 409;
-        err.code = 'ORDER_ID_CONFLICT';
-        throw err;
-    }
+    if (a && b && a !== b) throw orderConflictError();
 }
 
 /**
@@ -288,15 +318,13 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
         if (orderId) {
             let existing = findByOrderId(orderId);
             if (existing) {
-                checkOrderOwnership(existing, authScope);
-                if (!existing.authScope && authScope) {
-                    if (existing.webhookUrl && ownerClass(authScope) !== 'merchant') {
-                        const err = new Error('order_id sudah digunakan oleh pemilik/otorisasi lain');
-                        err.statusCode = 409;
-                        err.code = 'ORDER_ID_CONFLICT';
-                        throw err;
+                if (isUnverifiedOwner(existing.authScope)) {
+                    // Legacy order without a verifiable owner: only the merchant may claim it.
+                    if (ownerClass(authScope) !== 'merchant') throw orderConflictError();
+                    let claimInfo = db.db.prepare('UPDATE yuripay_payments SET auth_scope = ? WHERE id = ? AND auth_scope IS NULL').run(authScope, existing.id);
+                    if (!claimInfo || claimInfo.changes === 0) {
+                        claimInfo = db.db.prepare("UPDATE yuripay_payments SET auth_scope = ? WHERE id = ? AND auth_scope = 'legacy:unknown'").run(authScope, existing.id);
                     }
-                    const claimInfo = db.db.prepare('UPDATE yuripay_payments SET auth_scope = ? WHERE id = ? AND auth_scope IS NULL').run(authScope, existing.id);
                     if (claimInfo && claimInfo.changes === 0) {
                         existing = getPayment(existing.id) || findByOrderId(orderId) || existing;
                         checkOrderOwnership(existing, authScope);
@@ -307,6 +335,7 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
                         }
                     }
                 }
+                checkOrderOwnership(existing, authScope);
                 if (existing.status === 'PENDING' && new Date() >= existing.expiresAt) {
                     // Settle the stale invoice first (final mutation check, then EXPIRED or PAID)
                     await checkPaymentStatus(existing.id);

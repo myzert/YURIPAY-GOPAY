@@ -212,6 +212,10 @@ Merchant dan pelanggan dapat memilih gaya perayaan pembayaran sesuai kebutuhan b
 ### 4. 🛡️ Idempotensi Transaksi Penuh
 - Pembeli yang me-refresh browser atau mengalami gangguan koneksi tidak akan membuat tagihan baru.
 - Sistem mengikat transaksi berdasarkan `order_id` yang sama, menjaga integritas mutasi GoPay.
+- Batas akses replay `order_id`:
+  - `order_id` terikat permanen ke pemilik pertamanya. Pemilik lain (Public Key berbeda, atau Secret Key vs Public Key) akan mendapat `409 ORDER_ID_CONFLICT`, begitu juga jika nominal atau `webhook_url` berbeda.
+  - **Public Key** hanya mendapat kembali tagihan miliknya sendiri yang masih `PENDING`. Tagihan `PAID`/`EXPIRED` tidak diberikan lewat replay Public Key (`409`). Cek status lewat `payment_id`. Public Key bersifat publik, jadi gunakan `order_id` acak yang sulit ditebak.
+  - Data lama yang belum punya `auth_scope` dan tidak punya `webhook_url` ditandai `legacy:unknown`. Data ini hanya bisa diklaim merchant (Secret Key / sesi admin), dan klaim dengan Public Key selalu ditolak.
 
 ### 5. 🕶️ Stealth Auto-Redirect Port Pembayaran (Anti-Probe & Bot Scanner)
 - Demi keamanan operasional dari pemindaian bot, web crawler, atau pihak tidak bertanggung jawab, akses langsung ke root port pembayaran publik (`http://localhost:3001/` atau rute acak) **otomatis dialihkan (302 Redirect)** ke `https://www.google.com` atau repository GitHub resmi `https://github.com/myzert/yuripay`.
