@@ -399,6 +399,68 @@ describe('YURIPAY Payment Integrity Hardening', () => {
         );
     });
 
+    it('F-10: same Public Key replaying an EXPIRED order is rejected with 409 ORDER_ID_CONFLICT', async () => {
+        const isConflict = (err) => err.statusCode === 409 && err.code === 'ORDER_ID_CONFLICT';
+        const orderId = `PK-EXP-${uid()}`;
+        const base = 15000 + crypto.randomInt(0, 50000);
+
+        const created = await requestJson(paymentUrl, 'POST', '/api/create-payment', {
+            headers: { 'x-api-key': VALID_ENV.API_PUBLIC_KEY },
+            body: { nominal: base, order_id: orderId },
+        });
+        assert.equal(created.status, 200);
+        const firstId = created.json.data.payment_id;
+
+        const past = new Date(Date.now() - 60000).toISOString();
+        db.db.prepare("UPDATE yuripay_payments SET status = 'EXPIRED', expires_at = ? WHERE id = ?").run(past, firstId);
+        const mem = paymentStore.getPayment(firstId);
+        if (mem) {
+            mem.status = 'EXPIRED';
+            mem.expiresAt = new Date(past);
+        }
+
+        // Same Public Key + same parameters on EXPIRED order must return 409, never 200 or a new invoice
+        const replayHttp = await requestJson(paymentUrl, 'POST', '/api/create-payment', {
+            headers: { 'x-api-key': VALID_ENV.API_PUBLIC_KEY },
+            body: { nominal: base, order_id: orderId },
+        });
+        assert.equal(replayHttp.status, 409);
+        assert.equal(replayHttp.json.error, 'ORDER_ID_CONFLICT');
+
+        const secondReplayHttp = await requestJson(paymentUrl, 'POST', '/api/create-payment', {
+            headers: { 'x-api-key': VALID_ENV.API_PUBLIC_KEY },
+            body: { nominal: base, order_id: orderId },
+        });
+        assert.equal(secondReplayHttp.status, 409);
+        assert.equal(secondReplayHttp.json.error, 'ORDER_ID_CONFLICT');
+
+        const rows = db.db.prepare('SELECT id, order_id FROM yuripay_payments').all().filter((r) => r.order_id === orderId);
+        assert.equal(rows.length, 1, 'EXPIRED replay must not insert a new invoice');
+
+        // Also cover a stale PENDING invoice that settles to EXPIRED during the replay itself
+        const staleOrderId = `PK-STALE-${uid()}`;
+        const pk = 'public_key:pubSTALE1111';
+        const stale = await paymentStore.createPayment({ nominal: base + 100, orderId: staleOrderId, authScope: pk });
+        const stalePast = new Date(Date.now() - 60000);
+        db.db.prepare('UPDATE yuripay_payments SET expires_at = ? WHERE id = ?').run(stalePast.toISOString(), stale.id);
+        const staleMem = paymentStore.getPayment(stale.id);
+        if (staleMem) staleMem.expiresAt = stalePast;
+
+        const origGetMutations = gopayClient.getMutations;
+        gopayClient.getMutations = async () => [];
+        try {
+            await assert.rejects(
+                paymentStore.createPayment({ nominal: base + 100, orderId: staleOrderId, authScope: pk }),
+                isConflict,
+                'stale PENDING settled to EXPIRED must also reject Public Key replay with 409'
+            );
+        } finally {
+            gopayClient.getMutations = origGetMutations;
+        }
+        const staleRows = db.db.prepare('SELECT id, order_id FROM yuripay_payments').all().filter((r) => r.order_id === staleOrderId);
+        assert.equal(staleRows.length, 1, 'stale-to-EXPIRED replay must not insert a new invoice');
+    });
+
     it('R-F04: rotating API keys revokes old env secret, API_KEY, and env public keys', async () => {
         const prevKeys = apiKeyManager.getApiKeys();
         try {

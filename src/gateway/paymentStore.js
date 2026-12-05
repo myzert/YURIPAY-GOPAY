@@ -223,8 +223,8 @@ function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl 
     }
     // F-10 access boundary: the Public Key is published in frontends, so "same
     // Public Key" is not proof of identity. A Public Key replay may only get back
-    // a still-payable PENDING invoice it created itself; settled invoices (PAID)
-    // are only disclosed to the merchant (Secret Key / admin session).
+    // a still-payable PENDING invoice it created itself; settled or expired invoices
+    // (PAID/EXPIRED) are never disclosed or re-issued via Public Key replay.
     if (incomingIsPublic && existing.status !== 'PENDING') {
         throw orderConflictError();
     }
@@ -240,6 +240,25 @@ function checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl 
         err.code = 'ORDER_ID_CONFLICT';
         throw err;
     }
+}
+
+/**
+ * Resolve idempotent replay or conflict for an existing order_id.
+ * Returns the existing payment when replay is permitted, throws 409 on conflict
+ * (including any Public Key replay of PAID or EXPIRED orders), or returns null
+ * when the caller is allowed to issue a new invoice (e.g. merchant re-issuing EXPIRED).
+ */
+function resolveExistingOrderReplay(existing, { baseAmount, authScope, webhookUrl }) {
+    if (!existing) return null;
+    const isStillPending = existing.status === 'PENDING' && new Date() < existing.expiresAt;
+    if (isStillPending || existing.status === 'PAID') {
+        checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl });
+        return existing;
+    }
+    if (existing.status === 'EXPIRED' && String(authScope || '').startsWith('public_key')) {
+        checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl });
+    }
+    return null;
 }
 
 /**
@@ -341,10 +360,10 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
                     await checkPaymentStatus(existing.id);
                     existing = getPayment(existing.id) || existing;
                 }
-                if ((existing.status === 'PENDING' && new Date() < existing.expiresAt) || existing.status === 'PAID') {
-                    checkIdempotencyConflict(existing, { baseAmount, authScope, webhookUrl });
-                    console.log(`[PaymentStore] Idempotency Hit: Returning existing ${existing.status} payment ${existing.id} for order ${orderId}`);
-                    return existing;
+                const replayed = resolveExistingOrderReplay(existing, { baseAmount, authScope, webhookUrl });
+                if (replayed) {
+                    console.log(`[PaymentStore] Idempotency Hit: Returning existing ${replayed.status} payment ${replayed.id} for order ${orderId}`);
+                    return replayed;
                 }
             }
         }
@@ -462,10 +481,9 @@ async function createPayment({ nominal, orderId = null, customName, redirectUrl,
     const inFlight = pendingOrderCreations.get(orderId);
     if (inFlight) {
         await inFlight.catch(() => {});
-        const existingAfterWait = findByOrderId(orderId);
-        if (existingAfterWait && ((existingAfterWait.status === 'PENDING' && new Date() < existingAfterWait.expiresAt) || existingAfterWait.status === 'PAID')) {
-            checkIdempotencyConflict(existingAfterWait, { baseAmount, authScope, webhookUrl });
-            return existingAfterWait;
+        const replayed = resolveExistingOrderReplay(findByOrderId(orderId), { baseAmount, authScope, webhookUrl });
+        if (replayed) {
+            return replayed;
         }
     }
 
