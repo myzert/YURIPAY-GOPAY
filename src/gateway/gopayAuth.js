@@ -191,10 +191,10 @@ async function verifyOtp(otpCode, otpToken, formattedPhone = '', uniqueId = null
             });
 
             const configData = configRes.data?.data || configRes.data;
-            if (configData && configData.merchants && configData.merchants.length > 0) {
-                const firstMerchant = configData.merchants[0];
+            if (configData && (configData.merchant || (configData.merchants && configData.merchants.length > 0))) {
+                const firstMerchant = configData.merchant || configData.merchants[0];
                 merchantId = firstMerchant.id || merchantId;
-                outletName = firstMerchant.name || firstMerchant.restaurant_name || outletName;
+                outletName = firstMerchant.outlet_name || firstMerchant.name || firstMerchant.restaurant_name || outletName;
             } else if (configData && configData.user) {
                 outletName = configData.user.name || outletName;
             }
@@ -230,6 +230,89 @@ async function verifyOtp(otpCode, otpToken, formattedPhone = '', uniqueId = null
             success: false,
             message: `Verifikasi OTP Gagal: ${errMsg}${errTitle}`
         };
+    }
+}
+
+/**
+ * Login with GoBiz email + password (alternative to OTP).
+ * Flow verified against the live portal by AlfinAI/QrisMerchantID
+ * (email HAR, Sep 2026): POST /goid/login/request with login_type
+ * "password", then POST /goid/token with grant_type "password".
+ * Prerequisite: the merchant account must already have an email +
+ * password set in the portal, otherwise GoBiz rejects the login.
+ */
+async function loginWithEmailPassword(email, password) {
+    const cleanEmail = String(email || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return { success: false, message: 'Format email tidak valid.' };
+    }
+    if (!password) {
+        return { success: false, message: 'Password tidak boleh kosong.' };
+    }
+
+    const uid = getPersistentUniqueId();
+    const headers = await getGoBizHeaders(DEFAULT_USER_AGENT, null, uid);
+    headers['Authorization'] = 'Bearer'; // GoID rejects the request without it (missing_field)
+    const AUTH_BASE = 'https://api.gobiz.co.id'; // portal host 404s this route; api host verified live 2026-12-23
+
+    try {
+        await axios.post(`${AUTH_BASE}/goid/login/request`, {
+            email: cleanEmail,
+            login_type: 'password',
+            client_id: 'go-biz-web-new'
+        }, { headers, timeout: 12000 });
+
+        const response = await axios.post(`${AUTH_BASE}/goid/token`, {
+            client_id: 'go-biz-web-new',
+            grant_type: 'password',
+            data: { email: cleanEmail, password }
+        }, { headers, timeout: 12000 });
+
+        const tokenData = response.data?.data || response.data;
+        if (!tokenData || !tokenData.access_token) {
+            return { success: false, message: 'Login email gagal: access_token tidak ditemukan dalam respon GoBiz.' };
+        }
+
+        const accessToken = tokenData.access_token;
+        const refreshToken = tokenData.refresh_token;
+        const expiresInSeconds = tokenData.expires_in || 86400 * 30;
+        const expiresAt = new Date(Date.now() + expiresInSeconds * 1000).toISOString();
+
+        let merchantId = process.env.GOPAY_MERCHANT_ID || null;
+        let outletName = 'Outlet GoBiz Merchant';
+        try {
+            const configHeaders = await getGoBizHeaders(DEFAULT_USER_AGENT, accessToken, uid);
+            const configRes = await axios.get(GOBIZ_CONFIG_URL, { headers: configHeaders, timeout: 8000 });
+            const configData = configRes.data?.data || configRes.data;
+            if (configData && (configData.merchant || (configData.merchants && configData.merchants.length > 0))) {
+                const firstMerchant = configData.merchant || configData.merchants[0];
+                merchantId = firstMerchant.id || merchantId;
+                outletName = firstMerchant.outlet_name || firstMerchant.name || firstMerchant.restaurant_name || outletName;
+            } else if (configData && configData.user) {
+                outletName = configData.user.name || outletName;
+            }
+        } catch (confErr) {
+            console.warn('[GoPayAuth] Could not fetch user config, using fallback:', confErr.message);
+        }
+
+        const sessionData = {
+            email: cleanEmail,
+            merchant_id: merchantId,
+            outlet_name: outletName,
+            access_token: accessToken,
+            refresh_token: refreshToken,
+            unique_id: uid,
+            cookie: `access_token=${accessToken}; auth_method=goid`,
+            updated_at: new Date().toISOString(),
+            expires_at: expiresAt
+        };
+        saveSession(sessionData);
+        return { success: true, message: 'Login email GoBiz berhasil!', session: sessionData };
+    } catch (err) {
+        const errObj = err.response?.data?.errors?.[0];
+        const errMsg = errObj?.message || err.response?.data?.message || err.message;
+        const errTitle = errObj?.message_title ? ` [${errObj.message_title}]` : '';
+        return { success: false, message: `Login email Gagal: ${errMsg}${errTitle}` };
     }
 }
 
@@ -270,10 +353,10 @@ async function saveManualSession(rawInput, formattedPhone = '', customMerchantId
         });
 
         const configData = configRes.data?.data || configRes.data;
-        if (configData && configData.merchants && configData.merchants.length > 0) {
-            const firstMerchant = configData.merchants[0];
+        if (configData && (configData.merchant || (configData.merchants && configData.merchants.length > 0))) {
+                const firstMerchant = configData.merchant || configData.merchants[0];
             merchantId = firstMerchant.id || merchantId;
-            outletName = firstMerchant.name || firstMerchant.restaurant_name || outletName;
+            outletName = firstMerchant.outlet_name || firstMerchant.name || firstMerchant.restaurant_name || outletName;
         } else if (configData && configData.user) {
             outletName = configData.user.name || outletName;
         }
@@ -337,6 +420,7 @@ function loadSession() {
 module.exports = {
     requestOtp,
     verifyOtp,
+    loginWithEmailPassword,
     saveManualSession,
     saveSession,
     loadSession,
